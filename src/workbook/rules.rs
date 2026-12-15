@@ -927,7 +927,8 @@ impl WorksheetMut<'_> {
     /// `InvalidInput` for a bad range, formula or list, or texts over
     /// Excel's limits (32 characters for titles, 255 for messages);
     /// `Unsupported` when a rule covers only part of the range (its formulas
-    /// would have to move, which comes with 0.5), remove that one first;
+    /// would have to move, which comes with 0.5), remove that one first, or when
+    /// a rule in the range is stored as an extension;
     /// `Corrupt` when the sheet cannot be read.
     pub fn add_validation(
         &mut self,
@@ -952,17 +953,13 @@ impl WorksheetMut<'_> {
     /// # Errors
     ///
     /// `InvalidInput` for a bad range; `Unsupported` when a rule also covers
-    /// cells outside it, or the sheet keeps rules in an extension; `Corrupt`
-    /// when the sheet cannot be read.
+    /// cells outside it, or a rule in the range is stored as an extension (as
+    /// newer versions of Excel do for lists on other sheets); `Corrupt` when
+    /// the sheet cannot be read.
     pub fn remove_validations(&mut self, range: impl IntoCellRange) -> Result<&mut Self> {
         let range = self.range(range)?;
         self.edit_shell(|shell, limits| {
             let ctx = |e: Error| e.context(format!("range {}", range_text(range)));
-            if in_extension(shell, "dataValidation") {
-                return Err(ctx(Error::unsupported(
-                    "some rules of the sheet are stored as an extension, which cannot be edited yet",
-                )));
-            }
             check_cut(shell, range, limits).map_err(ctx)?;
             cut_validations(shell, range, limits)
         })?;
@@ -1036,8 +1033,40 @@ impl WorksheetMut<'_> {
     }
 }
 
-/// Refuses a range that covers a part of one of a rule's ranges.
+/// The ranges of the validation rules in the sheet's extension list.
+fn extension_ranges(shell: &Shell, limits: &Limits) -> Result<Vec<Range>> {
+    fn collect(e: &Elem, out: &mut Vec<Range>) -> Result<()> {
+        for c in &e.children {
+            if e.local() == "dataValidation" && c.local() == "sqref" {
+                out.extend(crate::model::span::parse_sqref(&c.text).ok_or_else(|| {
+                    Error::corrupt("a data validation extension has no valid sqref")
+                })?);
+            }
+            collect(c, out)?;
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    if in_extension(shell, "dataValidation")
+        && let Some(list) = shell.elem("extLst", limits)?
+    {
+        collect(&list, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// Refuses a range that covers a part of one of a rule's ranges, or cells
+/// with a rule in the extension list.
 fn check_cut(shell: &Shell, range: Range, limits: &Limits) -> Result<()> {
+    if let Some(r) = extension_ranges(shell, limits)?
+        .into_iter()
+        .find(|r| overlap(*r, range))
+    {
+        return Err(Error::unsupported(format!(
+            "the data validation rule on {} is stored as an extension, which cannot be edited yet",
+            range_text(r)
+        )));
+    }
     let list = shell.elem("dataValidations", limits)?;
     for v in list.iter().flat_map(|l| l.all("dataValidation")) {
         for r in sqref(v)? {
@@ -1258,7 +1287,7 @@ mod tests {
 
     #[test]
     fn rules_in_extensions_are_not_half_removed() {
-        let src = "<worksheet><sheetData/><extLst><ext><x14:conditionalFormattings xmlns:x14=\"u\"/><x14:dataValidations xmlns:x14=\"u\"/></ext></extLst></worksheet>";
+        let src = "<worksheet><sheetData/><extLst><ext><x14:conditionalFormattings xmlns:x14=\"u\"/><x14:dataValidations xmlns:x14=\"u\"><x14:dataValidation><xm:sqref xmlns:xm=\"m\">A1:A3 C1</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst></worksheet>";
         let mut wb = Workbook::new();
         wb.pkg
             .set_part("xl/worksheets/sheet1.xml", src.into(), None)
@@ -1267,8 +1296,11 @@ mod tests {
         for e in [
             s.clear_conditional_formats().err(),
             s.remove_validations("A1").err(),
+            s.add_validation("B1:C1", &Validation::list(["a"])).err(),
         ] {
             assert!(matches!(e.unwrap().kind(), ErrorKind::Unsupported(_)));
         }
+        s.add_validation("B1", &Validation::list(["a"])).unwrap();
+        s.remove_validations("B1:B9").unwrap();
     }
 }

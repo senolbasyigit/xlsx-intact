@@ -613,3 +613,38 @@ fn excel_accepts_conditional_formats() {
         );
     }
 }
+
+#[cfg(feature = "derive")]
+#[test]
+#[ignore = "needs desktop Excel; EXCEL_ACCEPT=1"]
+fn excel_accepts_rows_written_as_structs() {
+    use xlsx_intact::{ExcelDate, Row};
+    #[derive(Row)]
+    struct Payment {
+        #[row(rename = "ASM No", key)]
+        no: u32,
+        #[row(rename = "Tutar")]
+        amount: Option<f64>,
+        #[row(rename = "Tarih")]
+        date: Option<ExcelDate>,
+    }
+    let payment = |no, date| Payment {
+        no,
+        amount: Some(1.5),
+        date,
+    };
+    let mut wb = Workbook::new();
+    let mut s = wb.sheet_mut("Sheet1").unwrap();
+    s.write_rows("B2", &[payment(1, None), payment(2, None)])
+        .unwrap();
+    s.upsert_row(&payment(3, Some(ExcelDate(46371.0)))).unwrap();
+    accept_where(
+        &wb.to_bytes().unwrap(),
+        "rows.xlsx",
+        &joined(&[
+            "$wb.Worksheets.Item(1).UsedRange.Address($false,$false)",
+            "$wb.Worksheets.Item(1).Range('D5').Value().ToString('yyyy-MM-dd')",
+        ]),
+        "B2:D5|2026-12-15",
+    );
+}

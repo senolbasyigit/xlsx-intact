@@ -8,7 +8,7 @@
   <a href="https://github.com/senolbasyigit/xlsx-intact/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/senolbasyigit/xlsx-intact/ci.yml?branch=main&style=for-the-badge&logo=github&label=CI" alt="CI"></a>
   <br>
   <img src="https://img.shields.io/badge/unsafe-forbidden-58a6ff?style=for-the-badge" alt="unsafe forbidden">
-  <img src="https://img.shields.io/badge/dependencies-1-7ee8a6?style=for-the-badge" alt="one dependency">
+  <img src="https://img.shields.io/badge/dependencies-1-7ee8a6?style=for-the-badge" alt="one third-party dependency">
   <img src="https://img.shields.io/badge/MSRV-1.88-ffb35c?style=for-the-badge&logo=rust" alt="MSRV 1.88">
   <img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue?style=for-the-badge" alt="MIT or Apache-2.0">
 </p>
@@ -52,7 +52,7 @@ broken report.
 
 ```toml
 [dependencies]
-xlsx-intact = "0.1"
+xlsx-intact = "0.2"
 ```
 
 ```rust,no_run
@@ -219,6 +219,91 @@ workbook's style sheet, an identical existing font, fill, border or format
 is reused, and the formats already in the file are never rewritten.
 `set_style_id` still copies a format exactly by its index.
 
+### 📐 Layout, printing and protection
+
+```rust,no_run
+use xlsx_intact::{Color, Orientation, PageSetup, Paper, Rgb, SheetProtection, Workbook};
+
+fn main() -> xlsx_intact::Result<()> {
+    let mut wb = Workbook::open("report.xlsx")?;
+    let mut page = PageSetup::default();
+    page.orientation = Some(Orientation::Landscape);
+    page.paper = Some(Paper::A4);
+    page.fit_to = Some((1, 0)); // one page wide, as many as needed tall
+
+    wb.sheet_mut("Report")?
+        .merge("A1:D1")?
+        .set_column_width("B:D", 18.0)?
+        .set_columns_hidden("F", true)?
+        .set_row_height("1", 30.0)?
+        .freeze("B3")? // rows 1-2 and column A stay in view
+        .set_tab_color(Color::Rgb(Rgb(33, 115, 70)))?
+        .set_page_setup(&page)?
+        .set_print_area("A1:D40")?
+        .repeat_rows("1:2")?
+        .protect(&SheetProtection::default(), Some("password"))?;
+    wb.save()?;
+    Ok(())
+}
+```
+
+Sheet protection keeps people from changing cells by accident. It is not
+encryption: any program can read the sheet.
+
+### 🔗 Links, comments and names
+
+```rust,no_run
+use xlsx_intact::{Comment, Link, Workbook};
+
+fn main() -> xlsx_intact::Result<()> {
+    let mut wb = Workbook::open("staff.xlsx")?;
+    wb.define_name("TaxRate", "0.2")?;
+    wb.sheet_mut("Staff")?
+        .set_hyperlink("A2", "https://example.com/people/1")?
+        .set_hyperlink("A3", Link::to_cell("Details", "B7").tooltip("Open the details"))?
+        .set_comment("C2", Comment::new("Check with payroll").by("Ayşe"))?
+        .set_formula("D2", "C2*(1+TaxRate)")?;
+
+    for (cell, comment) in wb.sheet("Staff")?.comments()? {
+        println!("{cell}: {} ({})", comment.text, comment.author);
+    }
+    wb.save()?;
+    Ok(())
+}
+```
+
+Comments that Excel or other programs wrote keep their boxes, sizes and
+formatting when you add or remove others. Threaded comments are kept and can
+be read, but not edited yet.
+
+### 🚦 Data validation and conditional formatting
+
+```rust,no_run
+use xlsx_intact::{Color, Compare, ConditionalFormat, Rgb, Style, Validation, Workbook};
+
+fn main() -> xlsx_intact::Result<()> {
+    let mut wb = Workbook::open("payments.xlsx")?;
+    let red = Style::new()
+        .color(Color::Rgb(Rgb(156, 0, 6)))
+        .fill(Color::Rgb(Rgb(255, 199, 206)));
+    wb.sheet_mut("Payments")?
+        .add_validation("D2:D500", &Validation::list(["Open", "Paid"]))?
+        .add_validation(
+            "E2:E500",
+            &Validation::whole(Compare::between(1, 31)).error("Day", "Enter 1 to 31."),
+        )?
+        .add_conditional_format("C2:C500", &ConditionalFormat::cell(Compare::less(0), &red))?
+        // the whole row, by the value in column D
+        .add_conditional_format("A2:E500", &ConditionalFormat::formula("$D2=\"Open\"", &red))?;
+    wb.save()?;
+    Ok(())
+}
+```
+
+Also: lists from a range, dates, text length and formulas; duplicates, top
+and bottom values, averages, blanks, text, color scales, data bars and icon
+sets.
+
 ### 📋 Tables and Turkish data
 
 ```rust,no_run
@@ -256,6 +341,44 @@ fn main() -> xlsx_intact::Result<()> {
   append inside or directly below Excel tables and filter ranges.
 - Text and numeric keys are distinct. `"001"` never matches `1`.
 - `check_tr` reports possible problems without changing any cells.
+
+### 🦀 Rows as structs
+
+```rust,no_run
+use xlsx_intact::{ExcelDate, Row, Workbook};
+
+#[derive(Row, Debug)]
+struct Payment {
+    #[row(rename = "Invoice No", key)]
+    invoice: u32,
+    #[row(rename = "Customer")]
+    customer: String,
+    #[row(rename = "Amount")]
+    amount: Option<f64>, // an empty cell is None
+    #[row(rename = "Paid On")]
+    paid_on: Option<ExcelDate>,
+}
+
+fn main() -> xlsx_intact::Result<()> {
+    let mut wb = Workbook::open("payments.xlsx")?;
+    let mut payments: Vec<Payment> = wb.sheet("Payments")?.read_rows()?;
+
+    if let Some(p) = payments.iter_mut().find(|p| p.paid_on.is_none()) {
+        p.paid_on = Some(ExcelDate(46371.0)); // 2026-12-15
+        // finds the row by its key and writes only the cells that differ
+        wb.sheet_mut("Payments")?.upsert_row(p)?;
+    }
+    // a new table on a new sheet
+    wb.add_sheet("Copy")?.write_rows("A1", &payments)?;
+    wb.save()?;
+    Ok(())
+}
+```
+
+Types are strict: text in a number column is an error that names the cell
+(`Sheet 'Payments' > cell C7 > column 'Amount': …`), not a zero. Implement
+`CellField` to use your own types. The macro is a small crate of this
+project without dependencies; `default-features = false` leaves it out.
 
 ### 🆕 Creating workbooks
 
@@ -352,7 +475,7 @@ under `.xlsm`), because Excel would refuse to open it.
 
 ## 🛡️ Built to be trusted with other people's files
 
-- **`#![forbid(unsafe_code)]`** and a single dependency
+- **`#![forbid(unsafe_code)]`** and a single third-party dependency
   ([`miniz_oxide`](https://crates.io/crates/miniz_oxide) for deflate). The
   ZIP container, the XML reader and writer and the OOXML package layer are
   this crate's own, small, auditable code.
@@ -360,7 +483,7 @@ under `.xlsm`), because Excel would refuse to open it.
   (`Limits`) stop zip bombs and absurd sheet or relationship counts, and
   XML entity declarations are refused, so entity-expansion attacks cannot
   happen.
-- **Tested against the real thing.** Besides 240+ unit, integration and
+- **Tested against the real thing.** Besides 380+ unit, integration and
   doc tests, the acceptance suite opens the files this crate writes in
   desktop Excel and fails on any repair prompt or dialog. During
   development it was also run against thousands of randomly corrupted
@@ -369,12 +492,11 @@ under `.xlsm`), because Excel would refuse to open it.
 
 ## 🗺️ Roadmap
 
-`0.1` is the foundation: lossless open, edit and save; values, formulas and
-basic formatting. What comes next:
+`0.2` covers everyday editing: values, formulas, formatting, layout, rules
+and tables. What comes next:
 
 | Version | Planned |
 |---|---|
-| **0.2** | Full style system (fonts, fills, borders, alignment), merged cells, row and column properties, freeze panes, hyperlinks, comments, defined names, data validation, conditional formatting, page setup, protection |
 | **0.3** | Excel tables, images, shapes, charts, sparklines, themes |
 | **0.4** | VBA: read, export `.bas`, generate from source, replace modules, convert `.xlsx` ↔ `.xlsm` |
 | **0.5** | Formula parser; insert and delete rows and columns with references shifted |
@@ -382,7 +504,7 @@ basic formatting. What comes next:
 | **0.7** | Reading `.xlsb`, `.xls` and `.ods` |
 | **0.8** | Pivot tables, external connections, slicers |
 
-### Not in 0.1 yet
+### Not in 0.2 yet
 
 - Calculating formulas. Excel recalculates them on open; a workbook set to
   *manual* calculation keeps the old results until you press F9.
@@ -394,6 +516,9 @@ basic formatting. What comes next:
   `formula: None`).
 - Writing a gradient fill from scratch (one read from the file is kept when
   you change other parts of that format) and custom indexed palettes.
+- Editing threaded comments, and validation or conditional formatting rules
+  that newer Excel versions store as an extension. They are kept, and
+  calls that would damage them return `Unsupported`.
 - Moving a ZIP entry with a 32-bit offset past 4 GiB while editing (returns
   `Unsupported`; the workbook is unchanged).
 

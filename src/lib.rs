@@ -3,10 +3,10 @@
 //! `xlsx-intact` edits `.xlsx` and `.xlsm` files at the cell level: the
 //! worksheets you change are patched in place, and every other part of the
 //! file (VBA projects, charts, pivot tables, comments, features this crate
-//! does not know about) is copied byte for byte. It has no dependency besides
-//! a deflate implementation and no `unsafe` code, and treats every file as
-//! untrusted input: malformed files produce errors that name the part, sheet
-//! and cell, never panics.
+//! does not know about) is copied byte for byte. It has no third-party
+//! dependency besides a deflate implementation and no `unsafe` code, and
+//! treats every file as untrusted input: malformed files produce errors that
+//! name the part, sheet and cell, never panics.
 //!
 //! ```
 //! use xlsx_intact::{CellValue, Style, Workbook};
