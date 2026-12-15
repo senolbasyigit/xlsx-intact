@@ -28,6 +28,15 @@ pub(crate) fn assert_excel_accepts(bytes: &[u8], tag: &str) {
     );
 }
 
+/// The bytes of `tests/fixtures/<file>`.
+pub(crate) fn fixture_bytes(file: &str) -> Vec<u8> {
+    std::fs::read(format!(
+        "{}/tests/fixtures/{file}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
+}
+
 /// Reads `part` out of `tests/fixtures/<file>`.
 pub(crate) fn fixture_part(file: &str, part: &str) -> Vec<u8> {
     let path = format!("{}/tests/fixtures/{file}", env!("CARGO_MANIFEST_DIR"));

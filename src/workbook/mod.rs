@@ -122,6 +122,10 @@ pub struct Workbook {
     sst: OnceLock<SharedStrings>,
     styles_part: Option<String>,
     styles: OnceLock<Styles>,
+    theme_part: Option<String>,
+    /// The theme's scheme colors, read on first need; `None` when the
+    /// workbook has no readable theme.
+    theme: OnceLock<Option<[Option<crate::Rgb>; 12]>>,
 }
 
 impl std::fmt::Debug for Workbook {
@@ -267,6 +271,7 @@ impl Workbook {
         };
         let sst_part = find_part("sharedStrings")?;
         let styles_part = find_part("styles")?;
+        let theme_part = find_part("theme")?;
         let mut by_id = HashMap::new();
         for rel in &rels.items {
             if by_id.insert(&rel.id, rel).is_some() {
@@ -312,6 +317,8 @@ impl Workbook {
             sst: OnceLock::new(),
             styles_part,
             styles: OnceLock::new(),
+            theme_part,
+            theme: OnceLock::new(),
         })
     }
 
@@ -360,6 +367,35 @@ impl Workbook {
     #[must_use]
     pub fn style(&self, xf: u32) -> Option<Style> {
         self.styles().ok()?.get(xf)
+    }
+
+    /// The RGB value of a style color, as Excel shows it: an RGB color as
+    /// is; a theme color from the workbook's theme (the Office theme of
+    /// Excel 2013–2021 when the workbook has none) with its tint applied;
+    /// an indexed color from the default palette. `None` for
+    /// [`Color::Auto`](crate::Color::Auto), the system colors (indexed 64
+    /// and 65), and theme colors the theme does not define or cannot be
+    /// read.
+    ///
+    /// Excel's tint rounding is not documented: a tinted color can differ
+    /// from what Excel shows by up to 2 per channel. A custom indexed
+    /// palette (`<colors>` in the style sheet) is not applied. The theme is
+    /// only read, never written.
+    #[must_use]
+    pub fn resolve_color(&self, c: crate::Color) -> Option<crate::Rgb> {
+        let theme = self.theme.get_or_init(|| {
+            let part = self.theme_part.as_deref()?;
+            let xml = self.pkg.part(self.pkg.stored_name(part)?).ok()??;
+            crate::model::color::theme_colors(&xml, &self.limits).ok()
+        });
+        if self.theme_part.is_some() && theme.is_none() {
+            // A theme that cannot be read is not the Office theme.
+            return match c {
+                crate::Color::Theme { .. } => None,
+                c => crate::model::color::resolve(c, None),
+            };
+        }
+        crate::model::color::resolve(c, theme.as_ref())
     }
 
     /// Index of the sheet called `name`: the exact name first, else the

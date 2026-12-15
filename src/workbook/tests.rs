@@ -2,6 +2,7 @@ use super::*;
 use crate::ErrorKind;
 use crate::model::CellValue;
 use crate::package::Relationships;
+use crate::{Color, Rgb};
 
 const BASIC: &[u8] = include_bytes!("../../tests/fixtures/basic.xlsx");
 
@@ -1191,4 +1192,68 @@ fn read_modify_write_bold_keeps_format() {
         styles.contains(r#"<xf numFmtId="0" fontId="2" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1" applyProtection="1"><alignment vertical="center" indent="2" readingOrder="2"/><protection locked="0"/></xf>"#),
         "{styles}"
     );
+}
+
+#[test]
+fn resolve_theme_color_applies_tint() {
+    let wb = Workbook::from_bytes(crate::test_support::fixture_bytes("styled.xlsx")).unwrap();
+    let accent1 = |tint| Color::Theme { index: 4, tint };
+    assert_eq!(wb.resolve_color(accent1(0.0)), Some(Rgb(0x44, 0x72, 0xC4)));
+    // Excel shows 8EA9DB for "Accent 1, lighter 40%".
+    let Rgb(r, g, b) = wb.resolve_color(accent1(0.4)).unwrap();
+    assert!(r.abs_diff(0x8E) <= 2 && g.abs_diff(0xA9) <= 2 && b.abs_diff(0xDB) <= 2);
+    // theme="1" is dk1 (black text), theme="0" lt1.
+    assert_eq!(
+        wb.resolve_color(Color::Theme {
+            index: 1,
+            tint: 0.0
+        }),
+        Some(Rgb(0, 0, 0))
+    );
+    assert_eq!(
+        wb.resolve_color(Color::Theme {
+            index: 0,
+            tint: 0.0
+        }),
+        Some(Rgb(255, 255, 255))
+    );
+}
+
+#[test]
+fn resolve_rgb_passthrough() {
+    let wb = Workbook::new();
+    assert_eq!(
+        wb.resolve_color(Color::Rgb(Rgb(1, 2, 3))),
+        Some(Rgb(1, 2, 3))
+    );
+    assert_eq!(wb.resolve_color(Color::Auto), None);
+    assert_eq!(wb.resolve_color(Color::Indexed(2)), Some(Rgb(255, 0, 0)));
+    // No theme part: the Office theme.
+    assert_eq!(
+        wb.resolve_color(Color::Theme {
+            index: 5,
+            tint: 0.0
+        }),
+        Some(Rgb(0xED, 0x7D, 0x31))
+    );
+}
+
+#[test]
+fn unreadable_theme_resolves_no_theme_color() {
+    let mut pkg = Package::from_bytes(
+        crate::test_support::fixture_bytes("styled.xlsx"),
+        Limits::default(),
+    )
+    .unwrap();
+    pkg.set_part("xl/theme/theme1.xml", b"<a:theme".to_vec(), None)
+        .unwrap();
+    let wb = Workbook::from_bytes(pkg.to_bytes().unwrap()).unwrap();
+    assert_eq!(
+        wb.resolve_color(Color::Theme {
+            index: 4,
+            tint: 0.0
+        }),
+        None
+    );
+    assert_eq!(wb.resolve_color(Color::Indexed(2)), Some(Rgb(255, 0, 0)));
 }

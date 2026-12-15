@@ -196,17 +196,28 @@ fn main() -> xlsx_intact::Result<()> {
     sheet.set("A1", "Total")?.set_style("A1", &header)?;
     sheet.set("B1", 15230.5)?.set_style("B1", &money)?;
 
-    // copy an existing cell's exact format, including what `Style` can't express
-    let xf = wb.sheet("Report")?.cell("D5")?.style;
-    wb.sheet_mut("Report")?.set_style_id("D6", xf)?;
+    // read a cell's format, change one thing, write it elsewhere:
+    // everything else of the original format (even a gradient) is kept
+    let d5 = wb.style(wb.sheet("Report")?.cell("D5")?.style).unwrap_or_default();
+    println!("D5 font: {:?} {:?}pt", d5.font.name, d5.font.size);
+    wb.sheet_mut("Report")?.set_style("D6", &d5.bold())?;
+
+    // the color Excel shows for a theme color with a tint
+    let accent = Color::Theme { index: 4, tint: 0.4 };
+    println!("{:?}", wb.resolve_color(accent)); // ≈ Rgb(142, 169, 219)
     wb.save()?;
     Ok(())
 }
 ```
 
-New formats are appended to the workbook's style sheet, an identical
-existing format is reused where possible, and the formats already in the
-file are never rewritten.
+`Style` covers the whole cell format: font name, size, bold, italic,
+underline, strikethrough and color; solid and pattern fills; each border
+side (13 line styles, diagonals); horizontal and vertical alignment, wrap,
+indent, rotation and shrink-to-fit; protection; and colors as RGB, theme
+color with tint, or the indexed palette. New formats are appended to the
+workbook's style sheet, an identical existing font, fill, border or format
+is reused, and the formats already in the file are never rewritten.
+`set_style_id` still copies a format exactly by its index.
 
 ### 🆕 Creating workbooks
 
@@ -343,9 +354,8 @@ basic formatting. What comes next:
   first cell of a shared formula (their format can be changed).
 - The formula text of the other cells of a shared formula (they read as
   `formula: None`).
-- Every formatting property in `Style`: font name and size, theme colors,
-  pattern fills, per-side borders, vertical alignment and protection come
-  in 0.2. Until then `set_style_id` copies any existing format exactly.
+- Writing a gradient fill from scratch (one read from the file is kept when
+  you change other parts of that format) and custom indexed palettes.
 - Moving a ZIP entry with a 32-bit offset past 4 GiB while editing (returns
   `Unsupported`; the workbook is unchanged).
 

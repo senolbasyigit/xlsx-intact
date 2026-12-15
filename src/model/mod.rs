@@ -1,6 +1,7 @@
 //! Workbook-level model: cell references, values, shared strings and styles.
 
 mod cell_ref;
+pub(crate) mod color;
 mod shared_strings;
 mod styles;
 mod value;
