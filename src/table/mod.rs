@@ -1,8 +1,10 @@
 //! Tables discovered by matching a column title.
 
+mod check;
 pub mod tr;
 mod upsert;
 
+pub use check::TrIssue;
 pub(crate) use upsert::INSERT_BLOCKED;
 pub use upsert::Upsert;
 
@@ -119,6 +121,18 @@ impl Table {
         key_col: u16,
         matches: impl Fn(&CellValue) -> bool,
     ) -> Result<Scan> {
+        self.scan_cells(ws, key_col, matches, |_, _, _| {})
+    }
+
+    // Visit filled cells with their physical address and the column of their
+    // title. The scan determines the last data row only after reading the XML.
+    fn scan_cells(
+        &self,
+        ws: &Worksheet<'_>,
+        key_col: u16,
+        matches: impl Fn(&CellValue) -> bool,
+        mut visit: impl FnMut(CellRef, u16, &CellValue),
+    ) -> Result<Scan> {
         // Neither rows nor cells within a row need to be in coordinate order.
         let mut facts = BTreeMap::<u32, RowFacts>::new();
         for cell in ws.table_cells() {
@@ -130,6 +144,7 @@ impl Table {
             let Some(column) = self.table_column(col) else {
                 continue;
             };
+            visit(cell.at, column, &cell.value);
             let data = facts.entry(row).or_default();
             data.has_key |= column == key_col;
             data.matches |= col == key_col && matches(&cell.value);
@@ -259,7 +274,7 @@ fn anchor(merged: &[(CellRef, CellRef)], at: CellRef) -> CellRef {
 #[cfg(test)]
 mod tests {
     use crate::package::Package;
-    use crate::{CellRef, CellValue, ErrorKind, Limits, Result, Table, Workbook};
+    use crate::{CellRef, CellValue, ErrorKind, Limits, Result, Table, TrIssue, Workbook};
 
     fn with_sheet(xml: &str) -> Result<Workbook> {
         let mut pkg = Package::from_bytes(Workbook::new().to_bytes()?, Limits::default())?;
@@ -553,6 +568,179 @@ mod tests {
         let ws = wb.sheet("Sheet1")?;
         let err = ws.find_table("No")?.get(&ws, 1, "Ad").unwrap_err();
         assert!(matches!(err.kind(), ErrorKind::NotFound(_)));
+        Ok(())
+    }
+
+    fn check_tr(header: &str, rows: &str) -> Result<Vec<(CellRef, TrIssue)>> {
+        let wb = with_sheet(&format!(
+            r#"<worksheet><sheetData>
+                <row r="1"><c t="str"><v>{header}</v></c></row>
+                {rows}
+            </sheetData></worksheet>"#
+        ))?;
+        let ws = wb.sheet("Sheet1")?;
+        ws.find_table(header)?.check_tr(&ws)
+    }
+
+    #[test]
+    fn check_tr_flags_date_text() -> Result<()> {
+        let rows = r#"<row r="2"><c t="str"><v>15.12.2026</v></c></row>
+                      <row r="3"><c t="str"><v>31.04.2026</v></c></row>"#;
+        for title in ["Tarih", "Sicil"] {
+            assert_eq!(
+                check_tr(title, rows)?,
+                [("A2".parse()?, TrIssue::DateAsText)]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn check_tr_flags_number_text() -> Result<()> {
+        let rows = r#"<row r="2"><c t="str"><v>1.250,00</v></c></row>
+                      <row r="3"><c t="str"><v>001</v></c></row>"#;
+        assert_eq!(
+            check_tr("Tutar", rows)?,
+            [("A2".parse()?, TrIssue::NumberAsText)]
+        );
+        assert!(check_tr("TCKN", rows)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn check_tr_id_column_number_flagged() -> Result<()> {
+        let rows = r#"<row r="2"><c><v>123</v></c></row>"#;
+        for title in [
+            "T.C. Kimlik No",
+            "T.C.",
+            "T.C",
+            "TC/No",
+            "No-TCKN",
+            "KİMLİK",
+            "Ad (Tel.)",
+            "GSM:No",
+            "No,Cep",
+            "SİCİL No",
+        ] {
+            assert_eq!(
+                check_tr(title, rows)?,
+                [("A2".parse()?, TrIssue::IdAsNumber)],
+                "{title}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn check_tr_asm_no_not_flagged() -> Result<()> {
+        let rows = r#"<row r="2"><c><v>1</v></c></row>
+                      <row r="3"><c><v>123</v></c></row>"#;
+        assert!(check_tr("ASM No", rows)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn check_tr_precision_loss() -> Result<()> {
+        let rows = r#"<row r="2"><c><v>1e20</v></c></row>"#;
+        assert_eq!(
+            check_tr("IBAN", rows)?,
+            [
+                ("A2".parse()?, TrIssue::IdAsNumber),
+                ("A2".parse()?, TrIssue::IdPrecisionLost),
+            ]
+        );
+        let rows = r#"<row r="2"><c><v>-1e15</v></c></row>
+                      <row r="3"><c><v>999999999999999</v></c></row>"#;
+        assert_eq!(
+            check_tr("Tutar", rows)?,
+            [("A2".parse()?, TrIssue::IdPrecisionLost)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn check_tr_leading_zero_lost() -> Result<()> {
+        let rows = r#"<row r="2"><c t="str"><v>05321234567</v></c></row>
+                      <row r="3"><c><v>5321234567</v></c></row>"#;
+        assert_eq!(
+            check_tr("Telefon", rows)?,
+            [
+                ("A3".parse()?, TrIssue::LeadingZeroLost),
+                ("A3".parse()?, TrIssue::IdAsNumber),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn check_tr_skips_total_row() -> Result<()> {
+        let wb = with_sheet(
+            r#"<worksheet><sheetData>
+                <row r="1"><c t="str"><v>Ad</v></c><c t="str"><v>Tel</v></c></row>
+                <row r="2"><c t="str"><v>ABC</v></c><c><v>123</v></c></row>
+                <row r="3"><c t="str"><v>Toplam</v></c><c><v>12345</v></c></row>
+                <row r="4"><c r="B4"><v>1e20</v></c></row>
+            </sheetData></worksheet>"#,
+        )?;
+        let ws = wb.sheet("Sheet1")?;
+        assert_eq!(
+            ws.find_table("Ad")?.check_tr(&ws)?,
+            [("B2".parse()?, TrIssue::IdAsNumber)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn check_tr_ignores_cells_outside_table() -> Result<()> {
+        let wb = with_sheet(
+            r#"<worksheet><sheetData>
+                <row r="1"><c r="C1"><v>1e20</v></c></row>
+                <row r="2"><c r="B2" t="str"><v>Tel</v></c><c r="E2" t="str"><v>Ad</v></c></row>
+                <row r="3"><c r="A3"><v>1e15</v></c><c r="C3"><v>12</v></c>
+                    <c r="D3" t="str"><v>1,2</v></c><c r="F3"><v>1e20</v></c></row>
+                <row r="5"><c r="D5"><v>1e15</v></c></row>
+                <row r="7"><c r="C7"><v>12345</v></c></row>
+            </sheetData><mergeCells><mergeCell ref="B2:C2"/></mergeCells></worksheet>"#,
+        )?;
+        let ws = wb.sheet("Sheet1")?;
+        assert_eq!(
+            ws.find_table("Tel")?.check_tr(&ws)?,
+            [("C3".parse()?, TrIssue::IdAsNumber)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn check_tr_id_words_whole_word_only() -> Result<()> {
+        let rows = r#"<row r="2"><c><v>123</v></c></row>"#;
+        for title in ["Telefonsuz Durum", "Notel", "Numara"] {
+            assert!(check_tr(title, rows)?.is_empty(), "{title}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn check_tr_orders_unsorted_cells_and_counts_digits_per_column() -> Result<()> {
+        let wb = with_sheet(
+            r#"<worksheet><sheetData>
+                <row r="1"><c t="str"><v>Tel</v></c><c t="str"><v>TC</v></c></row>
+                <row r="4"><c t="str"><v>00 123</v></c><c t="str"><v>TR 12345678</v></c></row>
+                <row r="3"><c r="B3"><v>123</v></c><c r="A3"><v>1234</v></c></row>
+                <row r="2"><c r="B2"><v>12</v></c><c r="A2"><v>1.5</v></c></row>
+            </sheetData></worksheet>"#,
+        )?;
+        let ws = wb.sheet("Sheet1")?;
+        assert_eq!(
+            ws.find_table("Tel")?.check_tr(&ws)?,
+            [
+                ("A2".parse()?, TrIssue::IdAsNumber),
+                ("B2".parse()?, TrIssue::LeadingZeroLost),
+                ("B2".parse()?, TrIssue::IdAsNumber),
+                ("A3".parse()?, TrIssue::LeadingZeroLost),
+                ("A3".parse()?, TrIssue::IdAsNumber),
+                ("B3".parse()?, TrIssue::IdAsNumber),
+            ]
+        );
         Ok(())
     }
 }

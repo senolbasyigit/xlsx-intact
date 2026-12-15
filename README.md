@@ -219,6 +219,44 @@ workbook's style sheet, an identical existing font, fill, border or format
 is reused, and the formats already in the file are never rewritten.
 `set_style_id` still copies a format exactly by its index.
 
+### 📋 Tables and Turkish data
+
+```rust,no_run
+use xlsx_intact::{Workbook, tr};
+
+fn main() -> xlsx_intact::Result<()> {
+    let mut wb = Workbook::open("payments.xlsx")?;
+    let sheet = wb.sheet("Ödemeler")?;
+    let table = sheet.find_table("ASM No")?;
+    let rows = table.rows(&sheet)?;
+    if let Some(&first) = rows.first() {
+        println!("first amount: {:?}", table.get(&sheet, first, "Tutar")?);
+    }
+
+    if let Some(amount) = tr::parse_number("1.250,00") {
+        let result = wb.sheet_mut("Ödemeler")?.upsert_by(
+            &table, "ASM No", 42, &[("Tutar", amount.into())],
+        )?;
+        println!("created: {}, changed: {:?}", result.created, result.changed);
+    }
+
+    for (cell, issue) in table.check_tr(&wb.sheet("Ödemeler")?)? {
+        println!("{cell}: {issue:?}");
+    }
+    wb.save()?;
+    Ok(())
+}
+```
+
+- Headers match the whole title after folding case, dotted and dotless
+  `i`, and whitespace.
+- Three consecutive blank rows end a table. Shorter gaps are skipped.
+- `rows` and `check_tr` skip the total row.
+- `upsert_by` is all-or-nothing. It refuses to overwrite formulas or
+  append inside or directly below Excel tables and filter ranges.
+- Text and numeric keys are distinct. `"001"` never matches `1`.
+- `check_tr` reports possible problems without changing any cells.
+
 ### 🆕 Creating workbooks
 
 ```rust,no_run
