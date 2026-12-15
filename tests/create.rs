@@ -3,14 +3,10 @@
 mod common;
 
 use common::*;
-use xlsx_intact::{CellValue, ErrorKind, Rgb, Style, Workbook};
+use xlsx_intact::{CellValue, Color, ErrorKind, Rgb, Style, Workbook};
 
 fn bold_yellow() -> Style {
-    Style {
-        bold: true,
-        fill: Some(Rgb(255, 255, 0)),
-        ..Style::default()
-    }
+    Style::new().bold().fill(Color::Rgb(Rgb(255, 255, 0)))
 }
 
 pub fn new_workbook_bytes() -> Vec<u8> {

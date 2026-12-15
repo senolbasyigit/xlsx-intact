@@ -18,14 +18,14 @@
 //!     .set("A1", "Total")?
 //!     .set("B1", 42.5)?
 //!     .set_formula("C1", "B1*2")?
-//!     .set_style("A1", &Style { bold: true, ..Style::default() })?;
+//!     .set_style("A1", &Style::new().bold())?;
 //! let bytes = wb.to_bytes()?; // or `wb.save_as("out.xlsx")?`
 //!
 //! let wb = Workbook::from_bytes(bytes)?;
 //! let sheet = wb.sheet("Sheet1")?;
 //! assert_eq!(sheet.cell("B1")?.value, CellValue::Number(42.5));
 //! assert_eq!(sheet.cell("C1")?.formula.as_deref(), Some("B1*2"));
-//! assert!(wb.style(sheet.cell("A1")?.style).unwrap().bold);
+//! assert!(wb.style(sheet.cell("A1")?.style).unwrap().font.bold);
 //! # Ok(())
 //! # }
 //! ```
@@ -53,7 +53,10 @@ pub(crate) mod zip;
 
 pub use error::{Error, ErrorKind, Result};
 pub use limits::Limits;
-pub use model::{BorderStyle, CellError, CellRef, CellValue, HAlign, IntoCellRef, Rgb, Style};
+pub use model::{
+    Align, Border, BorderStyle, Borders, CellError, CellRef, CellValue, Color, Fill, Font, HAlign,
+    IntoCellRef, PatternKind, Protection, Rgb, Style, Underline, VAlign,
+};
 pub use sheet::Cell;
 pub use workbook::{Workbook, Worksheet, WorksheetMut};
 

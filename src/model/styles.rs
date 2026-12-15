@@ -10,7 +10,121 @@ use std::collections::{HashMap, HashSet};
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
-/// A border drawn on all four sides of a cell.
+/// A color as a style sheet stores it (§18.8.19).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub enum Color {
+    /// The color the application picks (black text, no line color); also
+    /// what an absent color means.
+    #[default]
+    Auto,
+    /// An explicit RGB color.
+    Rgb(Rgb),
+    /// Color `index` of the workbook theme, lightened (`tint` > 0) or
+    /// darkened (`tint` < 0) by up to 1.0.
+    Theme {
+        /// Index into the theme's color scheme.
+        index: u8,
+        /// Lightness change, from -1.0 to 1.0; 0.0 keeps the theme color.
+        tint: f64,
+    },
+    /// An entry of the legacy indexed palette.
+    Indexed(u8),
+}
+
+/// A font. `None` fields take the value of the workbook's default font.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Font {
+    /// Typeface name, such as `"Calibri"`.
+    pub name: Option<String>,
+    /// Size in points.
+    pub size: Option<f64>,
+    /// Bold.
+    pub bold: bool,
+    /// Italic.
+    pub italic: bool,
+    /// Underline kind; `None` is not underlined.
+    pub underline: Option<Underline>,
+    /// Strikethrough.
+    pub strike: bool,
+    /// Text color.
+    pub color: Color,
+}
+
+/// Underline kinds (§18.18.85).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Underline {
+    /// One line.
+    Single,
+    /// Two lines.
+    Double,
+    /// One line below the descenders.
+    SingleAccounting,
+    /// Two lines below the descenders.
+    DoubleAccounting,
+}
+
+/// A cell's background.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub enum Fill {
+    /// No fill.
+    #[default]
+    None,
+    /// A solid color.
+    Solid(Color),
+    /// A two-color pattern: `fg` draws the pattern over `bg`.
+    Pattern {
+        /// The pattern.
+        kind: PatternKind,
+        /// Pattern color.
+        fg: Color,
+        /// Background color.
+        bg: Color,
+    },
+    /// A fill this crate does not model, such as a gradient. Writing a style
+    /// read from the workbook keeps it unchanged.
+    Other,
+}
+
+/// Fill patterns other than none and solid (§18.18.55).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PatternKind {
+    /// 75% gray.
+    DarkGray,
+    /// 50% gray.
+    MediumGray,
+    /// 25% gray.
+    LightGray,
+    /// 12.5% gray.
+    Gray125,
+    /// 6.25% gray.
+    Gray0625,
+    /// Thick horizontal stripes.
+    DarkHorizontal,
+    /// Thick vertical stripes.
+    DarkVertical,
+    /// Thick diagonal stripes, top left to bottom right.
+    DarkDown,
+    /// Thick diagonal stripes, bottom left to top right.
+    DarkUp,
+    /// Thick grid.
+    DarkGrid,
+    /// Thick trellis.
+    DarkTrellis,
+    /// Thin horizontal stripes.
+    LightHorizontal,
+    /// Thin vertical stripes.
+    LightVertical,
+    /// Thin diagonal stripes, top left to bottom right.
+    LightDown,
+    /// Thin diagonal stripes, bottom left to top right.
+    LightUp,
+    /// Thin grid.
+    LightGrid,
+    /// Thin trellis.
+    LightTrellis,
+}
+
+/// Line styles of a border (§18.18.3).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BorderStyle {
     /// Thin line.
@@ -19,9 +133,72 @@ pub enum BorderStyle {
     Medium,
     /// Thick line.
     Thick,
+    /// Thin dashes.
+    Dashed,
+    /// Thin dots.
+    Dotted,
+    /// Double line.
+    Double,
+    /// Hairline.
+    Hair,
+    /// Medium dashes.
+    MediumDashed,
+    /// Thin dash-dot.
+    DashDot,
+    /// Medium dash-dot.
+    MediumDashDot,
+    /// Thin dash-dot-dot.
+    DashDotDot,
+    /// Medium dash-dot-dot.
+    MediumDashDotDot,
+    /// Slanted medium dash-dot.
+    SlantDashDot,
 }
 
-/// Horizontal alignment.
+/// One side of a border.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Border {
+    /// Line style.
+    pub style: BorderStyle,
+    /// Line color.
+    pub color: Color,
+}
+
+/// A cell's borders; `None` draws no line on that side.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Borders {
+    /// Left side.
+    pub left: Option<Border>,
+    /// Right side.
+    pub right: Option<Border>,
+    /// Top side.
+    pub top: Option<Border>,
+    /// Bottom side.
+    pub bottom: Option<Border>,
+    /// Diagonal line.
+    pub diagonal: Option<Border>,
+}
+
+impl Borders {
+    /// The same line, in the automatic color, on all four sides (no diagonal).
+    #[must_use]
+    pub fn all(style: BorderStyle) -> Self {
+        let side = Some(Border {
+            style,
+            color: Color::Auto,
+        });
+        Self {
+            left: side,
+            right: side,
+            top: side,
+            bottom: side,
+            diagonal: None,
+        }
+    }
+}
+
+/// Horizontal alignment; general alignment (text left, numbers right) is
+/// `None` in [`Align::h`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum HAlign {
     /// Left-aligned.
@@ -30,40 +207,280 @@ pub enum HAlign {
     Center,
     /// Right-aligned.
     Right,
+    /// Repeats the content to fill the cell.
+    Fill,
+    /// Justified.
+    Justify,
+    /// Centered across the selection.
+    CenterContinuous,
+    /// Distributed.
+    Distributed,
 }
 
-/// The formatting of a cell, as far as this crate models it.
+/// Vertical alignment.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum VAlign {
+    /// Top.
+    Top,
+    /// Centered.
+    Center,
+    /// Bottom.
+    Bottom,
+    /// Justified.
+    Justify,
+    /// Distributed.
+    Distributed,
+}
+
+/// Text placement in a cell.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Align {
+    /// Horizontal alignment; `None` is general.
+    pub h: Option<HAlign>,
+    /// Vertical alignment; `None` is the default (bottom).
+    pub v: Option<VAlign>,
+    /// Wrap text.
+    pub wrap: bool,
+    /// Indent level.
+    pub indent: u8,
+    /// Text rotation in degrees: 0–90 counterclockwise, 91–180 clockwise
+    /// (as 90 + degrees), 255 for vertical stacked text.
+    pub rotation: i16,
+    /// Shrink the text to fit the cell.
+    pub shrink: bool,
+}
+
+/// Cell protection; takes effect only when the sheet is protected.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Protection {
+    /// The cell cannot be edited. Excel's default is `true`.
+    pub locked: bool,
+    /// The formula is hidden.
+    pub hidden: bool,
+}
+
+impl Default for Protection {
+    fn default() -> Self {
+        Self {
+            locked: true,
+            hidden: false,
+        }
+    }
+}
+
+/// The formatting of a cell.
 ///
-/// `Style::default()` is the workbook's default cell format.
-///
-/// This is a deliberately small model: bold, italic, RGB font color, solid
-/// RGB fill, number format, a uniform border, horizontal alignment and
-/// wrapping. It cannot express font names and sizes, theme colors, pattern
-/// fills, per-side borders, vertical alignment, indents or protection, and
-/// reading a format into a `Style` drops them (see
-/// [`WorksheetMut::set_style`](crate::WorksheetMut::set_style) and
-/// [`set_style_id`](crate::WorksheetMut::set_style_id)). Version 0.2 will
-/// redesign it, so expect this type to change.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// `Style::default()` (or [`Style::new`]) is the workbook's default cell
+/// format. Build one with the chained setters
+/// (`Style::new().bold().fill(Color::Rgb(Rgb(255, 255, 0)))`) or by
+/// assigning fields to a default value; the fields are public for reading.
+/// A style also remembers which cell format it was read from, so it cannot
+/// be built with a struct literal; equality ignores that.
+#[derive(Clone, Debug, Default)]
 pub struct Style {
-    /// Bold font.
-    pub bold: bool,
-    /// Italic font.
-    pub italic: bool,
-    /// Font color; `None` keeps the default font's color.
-    pub font_color: Option<Rgb>,
-    /// Solid fill color.
-    pub fill: Option<Rgb>,
+    /// Font.
+    pub font: Font,
+    /// Background.
+    pub fill: Fill,
+    /// Borders.
+    pub borders: Borders,
     /// Number format code such as `"0.00"` or `"dd.mm.yyyy"`; `None` is General.
     /// `Some("General")` maps to the General format too, so reading the style
     /// back gives `None`.
     pub number_format: Option<String>,
-    /// Border on all four sides.
-    pub border: Option<BorderStyle>,
+    /// Alignment.
+    pub align: Align,
+    /// Protection.
+    pub protection: Protection,
+    /// The cell format this style was read from, if any.
+    #[allow(dead_code)] // read once styles are written back over their origin
+    pub(crate) origin: Option<u32>,
+}
+
+impl PartialEq for Style {
+    fn eq(&self, other: &Self) -> bool {
+        self.font == other.font
+            && self.fill == other.fill
+            && self.borders == other.borders
+            && self.number_format == other.number_format
+            && self.align == other.align
+            && self.protection == other.protection
+    }
+}
+
+impl Style {
+    /// The workbook's default cell format; same as `Style::default()`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Bold font.
+    #[must_use]
+    pub fn bold(mut self) -> Self {
+        self.font.bold = true;
+        self
+    }
+
+    /// Italic font.
+    #[must_use]
+    pub fn italic(mut self) -> Self {
+        self.font.italic = true;
+        self
+    }
+
+    /// Underlined font.
+    #[must_use]
+    pub fn underline(mut self, u: Underline) -> Self {
+        self.font.underline = Some(u);
+        self
+    }
+
+    /// Struck-through font.
+    #[must_use]
+    pub fn strike(mut self) -> Self {
+        self.font.strike = true;
+        self
+    }
+
+    /// Typeface name.
+    #[must_use]
+    pub fn font_name(mut self, name: &str) -> Self {
+        self.font.name = Some(name.to_owned());
+        self
+    }
+
+    /// Font size in points.
+    #[must_use]
+    pub fn size(mut self, points: f64) -> Self {
+        self.font.size = Some(points);
+        self
+    }
+
+    /// Text color.
+    #[must_use]
+    pub fn color(mut self, c: Color) -> Self {
+        self.font.color = c;
+        self
+    }
+
+    /// Solid background color.
+    #[must_use]
+    pub fn fill(mut self, c: Color) -> Self {
+        self.fill = Fill::Solid(c);
+        self
+    }
+
+    /// The same line on all four sides, see [`Borders::all`].
+    #[must_use]
+    pub fn border(mut self, style: BorderStyle) -> Self {
+        self.borders = Borders::all(style);
+        self
+    }
+
     /// Horizontal alignment.
-    pub h_align: Option<HAlign>,
+    #[must_use]
+    pub fn h_align(mut self, h: HAlign) -> Self {
+        self.align.h = Some(h);
+        self
+    }
+
+    /// Vertical alignment.
+    #[must_use]
+    pub fn v_align(mut self, v: VAlign) -> Self {
+        self.align.v = Some(v);
+        self
+    }
+
     /// Wrap text.
-    pub wrap: bool,
+    #[must_use]
+    pub fn wrap(mut self) -> Self {
+        self.align.wrap = true;
+        self
+    }
+
+    /// Number format code, such as `"#,##0.00"`.
+    #[must_use]
+    pub fn number_format(mut self, code: &str) -> Self {
+        self.number_format = Some(code.to_owned());
+        self
+    }
+
+    /// Whether the cell is locked when the sheet is protected.
+    #[must_use]
+    pub fn locked(mut self, locked: bool) -> Self {
+        self.protection.locked = locked;
+        self
+    }
+}
+
+impl BorderStyle {
+    fn as_str(self) -> &'static str {
+        match self {
+            BorderStyle::Thin => "thin",
+            BorderStyle::Medium => "medium",
+            BorderStyle::Thick => "thick",
+            BorderStyle::Dashed => "dashed",
+            BorderStyle::Dotted => "dotted",
+            BorderStyle::Double => "double",
+            BorderStyle::Hair => "hair",
+            BorderStyle::MediumDashed => "mediumDashed",
+            BorderStyle::DashDot => "dashDot",
+            BorderStyle::MediumDashDot => "mediumDashDot",
+            BorderStyle::DashDotDot => "dashDotDot",
+            BorderStyle::MediumDashDotDot => "mediumDashDotDot",
+            BorderStyle::SlantDashDot => "slantDashDot",
+        }
+    }
+}
+
+impl HAlign {
+    fn as_str(self) -> &'static str {
+        match self {
+            HAlign::Left => "left",
+            HAlign::Center => "center",
+            HAlign::Right => "right",
+            HAlign::Fill => "fill",
+            HAlign::Justify => "justify",
+            HAlign::CenterContinuous => "centerContinuous",
+            HAlign::Distributed => "distributed",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        [
+            HAlign::Left,
+            HAlign::Center,
+            HAlign::Right,
+            HAlign::Fill,
+            HAlign::Justify,
+            HAlign::CenterContinuous,
+            HAlign::Distributed,
+        ]
+        .into_iter()
+        .find(|h| h.as_str() == s)
+    }
+}
+
+/// The 0.1 model's uniform border: four equal sides in the automatic color,
+/// no diagonal, one of the three lines 0.1 wrote. Until the style sheet
+/// learns the full model, only this shape is read and written.
+fn uniform_border(b: &Borders) -> Option<BorderStyle> {
+    let side = b.left?;
+    let simple = side.color == Color::Auto
+        && matches!(
+            side.style,
+            BorderStyle::Thin | BorderStyle::Medium | BorderStyle::Thick
+        );
+    (simple && b.diagonal.is_none() && [b.right, b.top, b.bottom].iter().all(|s| *s == Some(side)))
+        .then_some(side.style)
+}
+
+fn rgb_of(c: Color) -> Option<Rgb> {
+    match c {
+        Color::Rgb(c) => Some(c),
+        _ => None,
+    }
 }
 
 /// Built-in number formats (§18.8.30) that have a fixed format code.
@@ -424,7 +841,7 @@ struct Section {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct Font {
+struct FontRec {
     bold: bool,
     italic: bool,
     color: Option<Rgb>,
@@ -474,7 +891,7 @@ pub(crate) struct Styles {
     has_cell_style_xfs: bool,
     sections: [Section; 5],
     num_fmts: Vec<(u32, String)>,
-    fonts: Vec<Font>,
+    fonts: Vec<FontRec>,
     fills: Vec<Option<Rgb>>,
     borders: Vec<Option<BorderStyle>>,
     xfs: Vec<Xf>,
@@ -628,7 +1045,7 @@ impl Styles {
                     None => (None, false),
                 }
             };
-            let font = Font {
+            let font = FontRec {
                 bold: f.flag("b"),
                 italic: f.flag("i"),
                 color,
@@ -704,12 +1121,9 @@ impl Styles {
     fn read_xfs(&mut self, items: &[Node]) {
         for (i, x) in items.iter().enumerate() {
             let align = x.child("alignment");
-            let h_align = match align.and_then(|a| a.attr("horizontal")) {
-                Some("left") => Some(HAlign::Left),
-                Some("center") => Some(HAlign::Center),
-                Some("right") => Some(HAlign::Right),
-                _ => None,
-            };
+            let h_align = align
+                .and_then(|a| a.attr("horizontal"))
+                .and_then(HAlign::parse);
             let wrap = matches!(align.and_then(|a| a.attr("wrapText")), Some("1" | "true"));
             let xf = Xf {
                 num_fmt: x.num("numFmtId"),
@@ -817,18 +1231,27 @@ impl Styles {
     pub(crate) fn get(&self, xf: u32) -> Option<Style> {
         let x = self.xfs.get(xf as usize)?;
         let font = self.fonts.get(x.font as usize).copied().unwrap_or_default();
+        let fill = self.fills.get(x.fill as usize).copied().flatten();
+        let border = self.borders.get(x.border as usize).copied().flatten();
         Some(Style {
-            bold: font.bold,
-            italic: font.italic,
-            font_color: font.color,
-            fill: self.fills.get(x.fill as usize).copied().flatten(),
+            font: Font {
+                bold: font.bold,
+                italic: font.italic,
+                color: font.color.map_or(Color::Auto, Color::Rgb),
+                ..Font::default()
+            },
+            fill: fill.map_or(Fill::None, |c| Fill::Solid(Color::Rgb(c))),
+            borders: border.map_or_else(Borders::default, Borders::all),
             number_format: match x.num_fmt {
                 0 => None,
                 id => self.format_code(id).map(str::to_owned),
             },
-            border: self.borders.get(x.border as usize).copied().flatten(),
-            h_align: x.h_align,
-            wrap: x.wrap,
+            align: Align {
+                h: x.h_align,
+                wrap: x.wrap,
+                ..Align::default()
+            },
+            ..Style::default()
         })
     }
 
@@ -839,10 +1262,13 @@ impl Styles {
         let xf = Xf {
             num_fmt: self.num_fmt_id(style.number_format.as_deref()),
             font: self.font_id(style),
-            fill: style.fill.map_or(0, |c| self.fill_id(c)),
-            border: style.border.map_or(0, |b| self.border_id(b)),
-            h_align: style.h_align,
-            wrap: style.wrap,
+            fill: match style.fill {
+                Fill::Solid(Color::Rgb(c)) => self.fill_id(c),
+                _ => 0,
+            },
+            border: uniform_border(&style.borders).map_or(0, |b| self.border_id(b)),
+            h_align: style.align.h,
+            wrap: style.align.wrap,
         };
         match self.xf_ids.get(&xf) {
             Some(&id) => id,
@@ -882,9 +1308,11 @@ impl Styles {
     }
 
     fn font_id(&mut self, s: &Style) -> u32 {
-        match self.font_ids.get(&(s.bold, s.italic, s.font_color)) {
+        let f = &s.font;
+        let color = rgb_of(f.color);
+        match self.font_ids.get(&(f.bold, f.italic, color)) {
             Some(&id) => id,
-            None => self.add_font(s.bold, s.italic, s.font_color),
+            None => self.add_font(f.bold, f.italic, color),
         }
     }
 
@@ -912,7 +1340,7 @@ impl Styles {
         }
         xml.push_str(&format!("</{p}font>"));
         let id = self.append(FONTS, xml);
-        self.fonts.push(Font {
+        self.fonts.push(FontRec {
             bold,
             italic,
             color,
@@ -941,11 +1369,7 @@ impl Styles {
             return id;
         }
         let p = &self.prefix;
-        let style = match b {
-            BorderStyle::Thin => "thin",
-            BorderStyle::Medium => "medium",
-            BorderStyle::Thick => "thick",
-        };
+        let style = b.as_str();
         let mut xml = format!("<{p}border>");
         for side in ["left", "right", "top", "bottom"] {
             xml.push_str(&format!(
@@ -981,12 +1405,7 @@ impl Styles {
         if x.h_align.is_some() || x.wrap {
             xml.push_str(&format!(r#" applyAlignment="1"><{p}alignment"#));
             if let Some(h) = x.h_align {
-                let h = match h {
-                    HAlign::Left => "left",
-                    HAlign::Center => "center",
-                    HAlign::Right => "right",
-                };
-                xml.push_str(&format!(r#" horizontal="{h}""#));
+                xml.push_str(&format!(r#" horizontal="{}""#, h.as_str()));
             }
             if x.wrap {
                 xml.push_str(r#" wrapText="1""#);
@@ -1148,10 +1567,90 @@ mod tests {
     }
 
     fn bold() -> Style {
-        Style {
-            bold: true,
-            ..Style::default()
+        Style::new().bold()
+    }
+
+    #[test]
+    fn builder_sets_fields() {
+        let s = Style::new()
+            .bold()
+            .italic()
+            .size(12.0)
+            .font_name("Arial")
+            .color(Color::Theme {
+                index: 4,
+                tint: -0.25,
+            })
+            .fill(Color::Indexed(13))
+            .border(BorderStyle::Dashed)
+            .h_align(HAlign::CenterContinuous)
+            .v_align(VAlign::Top)
+            .wrap()
+            .number_format("0.00")
+            .locked(false);
+        assert!(s.font.bold && s.font.italic);
+        assert_eq!(s.font.size, Some(12.0));
+        assert_eq!(s.font.name.as_deref(), Some("Arial"));
+        assert_eq!(
+            s.font.color,
+            Color::Theme {
+                index: 4,
+                tint: -0.25
+            }
+        );
+        assert_eq!(s.fill, Fill::Solid(Color::Indexed(13)));
+        assert_eq!(s.borders, Borders::all(BorderStyle::Dashed));
+        assert_eq!(s.borders.diagonal, None);
+        assert_eq!(s.align.h, Some(HAlign::CenterContinuous));
+        assert_eq!(s.align.v, Some(VAlign::Top));
+        assert!(s.align.wrap);
+        assert_eq!(s.number_format.as_deref(), Some("0.00"));
+        assert!(!s.protection.locked);
+    }
+
+    #[test]
+    fn default_is_unstyled() {
+        let s = Style::default();
+        assert_eq!(s, Style::new());
+        assert_eq!(s.font, Font::default());
+        assert_eq!(s.font.name, None);
+        assert_eq!(s.font.color, Color::Auto);
+        assert_eq!(s.fill, Fill::None);
+        assert_eq!(s.borders, Borders::default());
+        assert!(s.protection.locked && !s.protection.hidden);
+        assert_eq!(s.align, Align::default());
+        assert_eq!(s.origin, None);
+    }
+
+    #[test]
+    fn color_default_auto() {
+        assert_eq!(Color::default(), Color::Auto);
+        assert_eq!(Font::default().color, Color::Auto);
+    }
+
+    #[test]
+    fn equality_ignores_origin() {
+        let mut read = Style::new().bold();
+        read.origin = Some(7);
+        assert_eq!(read, Style::new().bold());
+    }
+
+    #[test]
+    fn halign_and_border_names_round_trip() {
+        for h in [
+            HAlign::Left,
+            HAlign::Center,
+            HAlign::Right,
+            HAlign::Fill,
+            HAlign::Justify,
+            HAlign::CenterContinuous,
+            HAlign::Distributed,
+        ] {
+            assert_eq!(HAlign::parse(h.as_str()), Some(h));
         }
+        assert_eq!(HAlign::parse("general"), None);
+        assert_eq!(BorderStyle::MediumDashDotDot.as_str(), "mediumDashDotDot");
+        assert_eq!(BorderStyle::SlantDashDot.as_str(), "slantDashDot");
     }
 
     #[test]
@@ -1176,16 +1675,10 @@ mod tests {
     fn non_canonical_borders_and_fills_are_not_reused() {
         let xml = br#"<styleSheet><fonts><font><sz val="11"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFFF00" tint="-0.25"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="3"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style="thin"><color rgb="FFFF0000"/></left><right style="thin"><color rgb="FFFF0000"/></right><top style="thin"><color rgb="FFFF0000"/></top><bottom style="thin"><color rgb="FFFF0000"/></bottom><diagonal/></border><border diagonalUp="1"><left style="thin"/><right style="thin"/><top style="thin"/><bottom style="thin"/><diagonal style="thin"/></border></borders><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/><xf numFmtId="0" fontId="0" fillId="0" borderId="1"/><xf numFmtId="0" fontId="0" fillId="2" borderId="0"/></cellXfs></styleSheet>"#;
         let mut s = Styles::parse(xml, &Limits::default()).unwrap();
-        let thin = Style {
-            border: Some(BorderStyle::Thin),
-            ..Style::default()
-        };
+        let thin = Style::new().border(BorderStyle::Thin);
         let id = s.add(&thin);
         assert!(id >= 3, "red-bordered xf 1 must not be reused: {id}");
-        let yellow = Style {
-            fill: Some(Rgb(0xFF, 0xFF, 0)),
-            ..Style::default()
-        };
+        let yellow = Style::new().fill(Color::Rgb(Rgb(0xFF, 0xFF, 0)));
         let yid = s.add(&yellow);
         assert!(yid >= 3, "tinted fill xf 2 must not be reused: {yid}");
         let out = String::from_utf8(s.to_xml()).unwrap();
@@ -1305,25 +1798,17 @@ mod tests {
     #[test]
     fn add_reuses_identical_existing_xf() {
         let (_, mut s) = styled();
-        let bold_thin = Style {
-            bold: true,
-            border: Some(BorderStyle::Thin),
-            ..Style::default()
-        };
+        let bold_thin = Style::new().bold().border(BorderStyle::Thin);
         assert_eq!(s.get(1), Some(bold_thin.clone()));
         assert_eq!(s.add(&bold_thin), 1);
         assert_eq!(s.add(&Style::default()), 0);
-        let yellow = Style {
-            fill: Some(Rgb(0xFF, 0xFF, 0)),
-            border: Some(BorderStyle::Thin),
-            ..Style::default()
-        };
+        let yellow = Style::new()
+            .fill(Color::Rgb(Rgb(0xFF, 0xFF, 0)))
+            .border(BorderStyle::Thin);
         assert_eq!(s.add(&yellow), 3);
-        let money = Style {
-            number_format: Some("#,##0.00".into()),
-            border: Some(BorderStyle::Thin),
-            ..Style::default()
-        };
+        let money = Style::new()
+            .number_format("#,##0.00")
+            .border(BorderStyle::Thin);
         assert_eq!(s.add(&money), 4);
         assert!(!s.is_dirty());
     }
@@ -1331,37 +1816,26 @@ mod tests {
     fn samples() -> Vec<Style> {
         vec![
             bold(),
-            Style {
-                italic: true,
-                font_color: Some(Rgb(0x12, 0x34, 0x56)),
-                ..Style::default()
-            },
-            Style {
-                fill: Some(Rgb(1, 2, 3)),
-                border: Some(BorderStyle::Medium),
-                h_align: Some(HAlign::Center),
-                ..Style::default()
-            },
-            Style {
-                number_format: Some("0.00".into()),
-                wrap: true,
-                ..Style::default()
-            },
-            Style {
-                bold: true,
-                italic: true,
-                font_color: Some(Rgb(255, 0, 0)),
-                fill: Some(Rgb(0, 255, 0)),
-                number_format: Some("dd.mm.yyyy".into()),
-                border: Some(BorderStyle::Thick),
-                h_align: Some(HAlign::Right),
-                wrap: true,
-            },
-            Style {
-                number_format: Some("0.000\"kg\"".into()),
-                h_align: Some(HAlign::Left),
-                ..Style::default()
-            },
+            Style::new()
+                .italic()
+                .color(Color::Rgb(Rgb(0x12, 0x34, 0x56))),
+            Style::new()
+                .fill(Color::Rgb(Rgb(1, 2, 3)))
+                .border(BorderStyle::Medium)
+                .h_align(HAlign::Center),
+            Style::new().number_format("0.00").wrap(),
+            Style::new()
+                .bold()
+                .italic()
+                .color(Color::Rgb(Rgb(255, 0, 0)))
+                .fill(Color::Rgb(Rgb(0, 255, 0)))
+                .number_format("dd.mm.yyyy")
+                .border(BorderStyle::Thick)
+                .h_align(HAlign::Right)
+                .wrap(),
+            Style::new()
+                .number_format("0.000\"kg\"")
+                .h_align(HAlign::Left),
         ]
     }
 
@@ -1388,10 +1862,7 @@ mod tests {
     #[test]
     fn custom_number_formats_get_fresh_ids() {
         let (_, mut s) = styled();
-        let id = s.add(&Style {
-            number_format: Some("0.000".into()),
-            ..Style::default()
-        });
+        let id = s.add(&Style::new().number_format("0.000"));
         let out = String::from_utf8(s.to_xml()).unwrap();
         let nf = section(&out, "numFmts");
         assert_eq!(
@@ -1412,14 +1883,8 @@ mod tests {
         // basic.xlsx already uses 164.
         let basic = fixture_part("basic.xlsx", "xl/styles.xml");
         let mut b = Styles::parse(&basic, &Limits::default()).unwrap();
-        b.add(&Style {
-            number_format: Some("0.000".into()),
-            ..Style::default()
-        });
-        let same = b.add(&Style {
-            number_format: Some("yyyy\\-mm\\-dd".into()),
-            ..Style::default()
-        });
+        b.add(&Style::new().number_format("0.000"));
+        let same = b.add(&Style::new().number_format("yyyy\\-mm\\-dd"));
         assert_eq!(same, 1, "existing custom format and xf are reused");
         let out = String::from_utf8(b.to_xml()).unwrap();
         assert!(out.contains(r#"<numFmts count="2"><numFmt numFmtId="164" formatCode="yyyy\-mm\-dd"/><numFmt numFmtId="165" formatCode="0.000"/></numFmts>"#), "{out}");
@@ -1430,12 +1895,10 @@ mod tests {
         let xml = br#"<x:styleSheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:numFmts count="0"/><x:fonts count="1"><x:font><x:sz val="11"/><x:name val="Arial"/></x:font></x:fonts><x:cellXfs count="1"><x:xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></x:cellXfs><x:extLst/></x:styleSheet>"#;
         let mut s = Styles::parse(xml, &Limits::default()).unwrap();
         let st = samples().pop().unwrap();
-        let fancy = Style {
-            fill: Some(Rgb(9, 9, 9)),
-            border: Some(BorderStyle::Thin),
-            bold: true,
-            ..st
-        };
+        let fancy = st
+            .fill(Color::Rgb(Rgb(9, 9, 9)))
+            .border(BorderStyle::Thin)
+            .bold();
         let id = s.add(&fancy);
         assert_eq!(id, 1);
         let out = String::from_utf8(s.to_xml()).unwrap();

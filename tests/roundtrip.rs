@@ -203,10 +203,7 @@ fn sheet_reflects_pending_edits() {
 #[test]
 fn later_edits_merge_with_earlier_ones() {
     let mut wb = Workbook::from_bytes(fixture_bytes("basic.xlsx")).unwrap();
-    let bold = Style {
-        bold: true,
-        ..Style::default()
-    };
+    let bold = Style::new().bold();
     wb.sheet_mut("Sheet1")
         .unwrap()
         .set("A5", "x")
@@ -268,13 +265,7 @@ fn second_save_without_edits_is_identical() {
         .unwrap()
         .set_formula("G2", "=A2&\"!\"")
         .unwrap()
-        .set_style(
-            "A1",
-            &Style {
-                italic: true,
-                ..Style::default()
-            },
-        )
+        .set_style("A1", &Style::new().italic())
         .unwrap();
     wb.save().unwrap();
     let first = std::fs::read(&path).unwrap();

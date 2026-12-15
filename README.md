@@ -180,22 +180,17 @@ fn main() -> xlsx_intact::Result<()> {
 ### 🎨 Formatting
 
 ```rust,no_run
-use xlsx_intact::{BorderStyle, HAlign, Rgb, Style, Workbook};
+use xlsx_intact::{BorderStyle, Color, HAlign, Rgb, Style, Workbook};
 
 fn main() -> xlsx_intact::Result<()> {
     let mut wb = Workbook::open("report.xlsx")?;
-    let header = Style {
-        bold: true,
-        font_color: Some(Rgb(255, 255, 255)),
-        fill: Some(Rgb(33, 115, 70)),
-        border: Some(BorderStyle::Thin),
-        h_align: Some(HAlign::Center),
-        ..Style::default()
-    };
-    let money = Style {
-        number_format: Some("#,##0.00 \"€\"".into()),
-        ..Style::default()
-    };
+    let header = Style::new()
+        .bold()
+        .color(Color::Rgb(Rgb(255, 255, 255)))
+        .fill(Color::Rgb(Rgb(33, 115, 70)))
+        .border(BorderStyle::Thin)
+        .h_align(HAlign::Center);
+    let money = Style::new().number_format("#,##0.00 \"€\"");
 
     let mut sheet = wb.sheet_mut("Report")?;
     sheet.set("A1", "Total")?.set_style("A1", &header)?;
@@ -222,7 +217,7 @@ fn main() -> xlsx_intact::Result<()> {
     let mut wb = Workbook::new(); // one empty sheet called "Sheet1"
     wb.sheet_mut("Sheet1")?
         .set("A1", "Name")?
-        .set_style("A1", &Style { bold: true, ..Style::default() })?;
+        .set_style("A1", &Style::new().bold())?;
 
     let mut leave = wb.add_sheet("Personel İzin")?; // Unicode names welcome
     leave.set("A1", "Ayşe")?.set("B1", 3_i64)?;

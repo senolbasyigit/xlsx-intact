@@ -91,13 +91,7 @@ fn missing_shared_strings_and_styles_are_created_on_first_use() {
         .unwrap()
         .set("A1", "text")
         .unwrap()
-        .set_style(
-            "A1",
-            &Style {
-                bold: true,
-                ..Style::default()
-            },
-        )
+        .set_style("A1", &Style::new().bold())
         .unwrap();
     let out = wb.to_bytes().unwrap();
     let pkg = Package::from_bytes(out.clone(), Limits::default()).unwrap();
@@ -121,7 +115,7 @@ fn missing_shared_strings_and_styles_are_created_on_first_use() {
     let wb = Workbook::from_bytes(out).unwrap();
     let a1 = wb.sheet("Data").unwrap().cell("A1").unwrap();
     assert_eq!(a1.value, CellValue::Text("text".into()));
-    assert!(wb.style(a1.style).unwrap().bold);
+    assert!(wb.style(a1.style).unwrap().font.bold);
 }
 
 #[test]
@@ -547,10 +541,7 @@ fn discard_edits_drops_pending_edits() {
 #[test]
 fn clear_after_set_style_keeps_the_style() {
     let mut wb = Workbook::new();
-    let bold = Style {
-        bold: true,
-        ..Style::default()
-    };
+    let bold = Style::new().bold();
     wb.sheet_mut("Sheet1")
         .unwrap()
         .set("A1", 1.0)
@@ -568,7 +559,7 @@ fn clear_after_set_style_keeps_the_style() {
     for at in ["A1", "B1"] {
         let c = s.cell(at).unwrap();
         assert_eq!(c.value, CellValue::Empty, "{at}");
-        assert!(wb.style(c.style).unwrap().bold, "{at}");
+        assert!(wb.style(c.style).unwrap().font.bold, "{at}");
     }
 }
 
@@ -1002,13 +993,7 @@ fn derived_font_keeps_namespace() {
         .unwrap();
     wb.sheet_mut("Sheet1")
         .unwrap()
-        .set_style(
-            "A1",
-            &Style {
-                bold: true,
-                ..Style::default()
-            },
-        )
+        .set_style("A1", &Style::new().bold())
         .unwrap();
     wb.to_bytes().unwrap();
     let out = part_text(&wb, "xl/styles.xml");

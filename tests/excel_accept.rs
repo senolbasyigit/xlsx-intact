@@ -6,7 +6,7 @@
 mod common;
 
 use common::*;
-use xlsx_intact::{BorderStyle, CellValue, HAlign, Rgb, Style, Workbook};
+use xlsx_intact::{BorderStyle, CellValue, Color, HAlign, Rgb, Style, Workbook};
 
 fn accept(bytes: &[u8], file: &str) {
     accept_reading(bytes, file, None);
@@ -120,11 +120,7 @@ fn excel_accepts_new_workbook() {
         .unwrap()
         .set_style(
             "D1",
-            &Style {
-                bold: true,
-                fill: Some(Rgb(255, 255, 0)),
-                ..Style::default()
-            },
+            &Style::new().bold().fill(Color::Rgb(Rgb(255, 255, 0))),
         )
         .unwrap()
         .set("E1", CellValue::DateTime(46371.0))
@@ -168,15 +164,13 @@ fn excel_accepts_styled_edits() {
         .unwrap()
         .set_style(
             "A2",
-            &Style {
-                italic: true,
-                font_color: Some(Rgb(0, 0, 255)),
-                border: Some(BorderStyle::Medium),
-                h_align: Some(HAlign::Center),
-                wrap: true,
-                number_format: Some("0.000".into()),
-                ..Style::default()
-            },
+            &Style::new()
+                .italic()
+                .color(Color::Rgb(Rgb(0, 0, 255)))
+                .border(BorderStyle::Medium)
+                .h_align(HAlign::Center)
+                .wrap()
+                .number_format("0.000"),
         )
         .unwrap()
         .set("E3", CellValue::DateTime(46000.25))

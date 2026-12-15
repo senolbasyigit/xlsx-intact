@@ -122,9 +122,10 @@ fn formulas_text_and_number_formats_are_checked() {
     invalid(s.set("B1", "a".repeat(32_768)));
     invalid(s.set("B1", "𝔸".repeat(16_384)));
     // number formats: at most 255 characters, no control characters
-    let fmt = |f: String| Style {
-        number_format: Some(f),
-        ..Style::default()
+    let fmt = |f: String| {
+        let mut st = Style::new();
+        st.number_format = Some(f);
+        st
     };
     s.set_style("C1", &fmt("0".repeat(255))).unwrap();
     invalid(s.set_style("C1", &fmt("0".repeat(256))));

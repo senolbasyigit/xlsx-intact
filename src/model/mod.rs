@@ -8,5 +8,8 @@ mod value;
 pub use cell_ref::{CellRef, IntoCellRef};
 pub(crate) use shared_strings::SharedStrings;
 pub(crate) use styles::Styles;
-pub use styles::{BorderStyle, HAlign, Rgb, Style};
+pub use styles::{
+    Align, Border, BorderStyle, Borders, Color, Fill, Font, HAlign, PatternKind, Protection, Rgb,
+    Style, Underline, VAlign,
+};
 pub use value::{CellError, CellValue};
