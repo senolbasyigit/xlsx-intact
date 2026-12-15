@@ -5,6 +5,7 @@
 use crate::xml::{Event, Tag, XmlReader, escape_attr, raw_attrs};
 use crate::{Error, Limits, Result};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// An opaque RGB color.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -319,9 +320,19 @@ pub struct Style {
     /// Protection.
     pub protection: Protection,
     /// The cell format this style was read from, if any.
-    #[allow(dead_code)] // read once styles are written back over their origin
-    pub(crate) origin: Option<u32>,
+    pub(crate) origin: Option<Origin>,
 }
+
+/// A cell format of one style sheet, where a [`Style`] was read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Origin {
+    /// [`Styles::id`] of the style sheet.
+    pub(crate) sheet: u64,
+    pub(crate) xf: u32,
+}
+
+/// Source of [`Styles::id`].
+static NEXT_SHEET_ID: AtomicU64 = AtomicU64::new(1);
 
 impl PartialEq for Style {
     fn eq(&self, other: &Self) -> bool {
@@ -1072,6 +1083,139 @@ fn color_xml(p: &str, name: &str, c: Color) -> String {
     format!("<{p}{name} {attrs}/>")
 }
 
+fn bit(on: bool) -> String {
+    if on { "1" } else { "0" }.to_owned()
+}
+
+/// An `<alignment>` element with the non-default values of `a`.
+fn alignment_xml(p: &str, a: &Align) -> String {
+    let mut xml = format!("<{p}alignment");
+    if let Some(h) = a.h {
+        xml.push_str(&format!(r#" horizontal="{}""#, h.as_str()));
+    }
+    if let Some(v) = a.v {
+        xml.push_str(&format!(r#" vertical="{}""#, v.as_str()));
+    }
+    if a.rotation != 0 {
+        xml.push_str(&format!(r#" textRotation="{}""#, a.rotation));
+    }
+    if a.wrap {
+        xml.push_str(r#" wrapText="1""#);
+    }
+    if a.indent != 0 {
+        xml.push_str(&format!(r#" indent="{}""#, a.indent));
+    }
+    if a.shrink {
+        xml.push_str(r#" shrinkToFit="1""#);
+    }
+    xml.push_str("/>");
+    xml
+}
+
+/// A `<protection>` element with the non-default values of `p`.
+fn protection_xml(prefix: &str, p: &Protection) -> String {
+    let mut xml = format!("<{prefix}protection");
+    if !p.locked {
+        xml.push_str(r#" locked="0""#);
+    }
+    if p.hidden {
+        xml.push_str(r#" hidden="1""#);
+    }
+    xml.push_str("/>");
+    xml
+}
+
+/// The `<alignment>` attributes that change `old` into `new`, defaults
+/// written out (`general`, `bottom`, `0`).
+fn align_sets(old: &Align, new: &Align) -> Vec<(&'static str, String)> {
+    let mut sets = Vec::new();
+    if old.h != new.h {
+        sets.push((
+            "horizontal",
+            new.h.map_or("general", HAlign::as_str).to_owned(),
+        ));
+    }
+    if old.v != new.v {
+        sets.push((
+            "vertical",
+            new.v.map_or("bottom", VAlign::as_str).to_owned(),
+        ));
+    }
+    if old.rotation != new.rotation {
+        sets.push(("textRotation", new.rotation.to_string()));
+    }
+    if old.wrap != new.wrap {
+        sets.push(("wrapText", bit(new.wrap)));
+    }
+    if old.indent != new.indent {
+        sets.push(("indent", new.indent.to_string()));
+    }
+    if old.shrink != new.shrink {
+        sets.push(("shrinkToFit", bit(new.shrink)));
+    }
+    sets
+}
+
+/// A replacement of `raw[start..end]`.
+type Splice = (usize, usize, Vec<u8>);
+
+/// Splices that set `sets` on the start tag at offset `at` of `raw`:
+/// existing values are replaced in place (keeping their quotes), missing
+/// attributes are added after the last one. `None` when there is no
+/// well-formed tag at `at`.
+fn attr_splices(raw: &[u8], at: usize, sets: &[(&str, String)]) -> Option<Vec<Splice>> {
+    let slice = raw.get(at..)?;
+    let mut r = XmlReader::new(slice, &Limits::default());
+    let tag = match r.next().ok()?? {
+        Event::Start(t) | Event::Empty(t) => t,
+        _ => return None,
+    };
+    let attrs = raw_attrs(&tag).ok()?;
+    let close = if slice.get(..tag.end)?.ends_with(b"/>") {
+        tag.end - 2
+    } else {
+        tag.end - 1
+    };
+    let name_end = tag.start + 1 + tag.name.len();
+    let after = attrs
+        .iter()
+        .map(|a| a.value.end + 1)
+        .max()
+        .unwrap_or(name_end)
+        .min(close);
+    let mut out = Vec::new();
+    let mut added = String::new();
+    for (name, value) in sets {
+        let value = escape_attr(value).to_string();
+        match attrs.iter().find(|a| a.name == name.as_bytes()) {
+            Some(a) => out.push((at + a.value.start, at + a.value.end, value.into_bytes())),
+            None => added.push_str(&format!(r#" {name}="{value}""#)),
+        }
+    }
+    if !added.is_empty() {
+        out.push((at + after, at + after, added.into_bytes()));
+    }
+    Some(out)
+}
+
+/// `raw` with the splices applied; insertions at one offset keep their
+/// order. `None` if two splices overlap or one is out of range.
+fn apply_splices(raw: &[u8], mut splices: Vec<Splice>) -> Option<Vec<u8>> {
+    splices.sort_by_key(|s| (s.0, s.1));
+    let mut out = Vec::with_capacity(raw.len() + 64);
+    let mut pos = 0;
+    for (start, end, bytes) in splices {
+        if start < pos {
+            return None;
+        }
+        out.extend_from_slice(raw.get(pos..start)?);
+        out.extend_from_slice(&bytes);
+        pos = end;
+    }
+    out.extend_from_slice(raw.get(pos..)?);
+    Some(out)
+}
+
 /// The record indices of an `<xf>` element.
 fn xf_indices(x: &Node) -> Xf {
     Xf {
@@ -1327,10 +1471,11 @@ pub(crate) struct Styles {
     /// Cell formats made by [`with_num_fmt`](Self::with_num_fmt):
     /// (source format, number format id) to the new format.
     num_fmt_xfs: HashMap<(u32, u32), u32>,
-    /// Children of font 0 as (local name, bytes); new fonts copy them.
-    font_base: Vec<(String, Vec<u8>)>,
-    /// Bindings local to font 0, needed by its copied children.
-    font_namespaces: String,
+    /// Identifies this style sheet among all parsed in the process, so a
+    /// [`Style`] read from another workbook is not taken for one of ours.
+    id: u64,
+    /// Cell formats patched from an origin (see `add_over`), by their bytes.
+    patched_xfs: HashMap<Vec<u8>, u32>,
     // Reusable records by `Key`, existing and appended; the first one wins.
     font_ids: HashMap<(String, Vec<u8>), u32>,
     fill_ids: HashMap<String, u32>,
@@ -1394,8 +1539,8 @@ impl Styles {
             fill_raw: Vec::new(),
             border_raw: Vec::new(),
             num_fmt_xfs: HashMap::new(),
-            font_base: Vec::new(),
-            font_namespaces: String::new(),
+            id: NEXT_SHEET_ID.fetch_add(1, Ordering::Relaxed),
+            patched_xfs: HashMap::new(),
             font_ids: HashMap::new(),
             fill_ids: HashMap::new(),
             border_ids: HashMap::new(),
@@ -1427,7 +1572,6 @@ impl Styles {
             }
             match k {
                 NUM_FMTS => s.read_num_fmts(&items),
-                FONTS => s.read_fonts(&items),
                 XFS => s.read_xfs(&items),
                 _ => {}
             }
@@ -1484,22 +1628,6 @@ impl Styles {
         }
     }
 
-    /// Keeps font 0's children and namespace bindings for new fonts.
-    fn read_fonts(&mut self, items: &[Node]) {
-        let Some(base) = items.first() else { return };
-        for (name, uri) in &base.attrs {
-            if name == "xmlns" || name.starts_with("xmlns:") {
-                self.font_namespaces
-                    .push_str(&format!(r#" {name}="{}""#, escape_attr(uri)));
-            }
-        }
-        self.font_base = base
-            .children
-            .iter()
-            .map(|c| (c.local().to_owned(), c.raw(&self.src).to_vec()))
-            .collect();
-    }
-
     fn read_xfs(&mut self, items: &[Node]) {
         for x in items {
             self.xfs.push(xf_indices(x));
@@ -1511,14 +1639,7 @@ impl Styles {
     fn seed_missing(&mut self) {
         let p = self.prefix.clone();
         if self.font_models.is_empty() {
-            self.font_base = vec![
-                ("sz".into(), format!(r#"<{p}sz val="11"/>"#).into_bytes()),
-                (
-                    "name".into(),
-                    format!(r#"<{p}name val="Calibri"/>"#).into_bytes(),
-                ),
-            ];
-            self.add_font(&Self::fallback_font());
+            self.add_font(&Self::fallback_font(), 0);
         }
         while self.fill_models.len() < 2 {
             let pattern = if self.fill_models.is_empty() {
@@ -1611,7 +1732,7 @@ impl Styles {
             },
             align,
             protection,
-            origin: Some(xf),
+            origin: Some(Origin { sheet: self.id, xf }),
         })
     }
 
@@ -1620,21 +1741,26 @@ impl Styles {
     /// one exists. Existing indices never change. Font fields left at `None`
     /// (and an automatic color) take font 0's value. A [`Fill::Other`]
     /// cannot be written and counts as no fill.
+    ///
+    /// A style read from this style sheet that is unchanged gives its own
+    /// format back. A changed one gets a copy of its format with only the
+    /// changed parts replaced, so what the model does not describe (unknown
+    /// attributes, a gradient fill, a superscript font) stays.
     pub(crate) fn add(&mut self, style: &Style) -> u32 {
-        let base = self.base_font();
-        let f = &style.font;
-        let font = Font {
-            name: f.name.clone().or(base.name),
-            size: f.size.or(base.size),
-            color: match f.color {
-                Color::Auto => base.color,
-                c => c,
-            },
-            ..f.clone()
-        };
+        if let Some(o) = style.origin.filter(|o| o.sheet == self.id)
+            && let Some(orig) = self.get(o.xf)
+        {
+            if orig == *style {
+                return o.xf;
+            }
+            if let Some(id) = self.add_over(o.xf, &orig, style) {
+                return id;
+            }
+        }
+        let font = self.resolve_font(&style.font);
         let xf = Xf {
             num_fmt: self.num_fmt_id(style.number_format.as_deref()),
-            font: self.font_id(&font),
+            font: self.font_id(&font, 0),
             fill: self.fill_id(style.fill),
             border: self.border_id(style.borders),
         };
@@ -1675,6 +1801,138 @@ impl Styles {
         id
     }
 
+    /// `f` with the fields it leaves to the workbook default taken from
+    /// font 0.
+    fn resolve_font(&self, f: &Font) -> Font {
+        let base = self.base_font();
+        Font {
+            name: f.name.clone().or(base.name),
+            size: f.size.or(base.size),
+            color: match f.color {
+                Color::Auto => base.color,
+                c => c,
+            },
+            ..f.clone()
+        }
+    }
+
+    /// A copy of cell format `xf` (read as `orig`) changed to `style`: the
+    /// font, fill, border and number format that differ are replaced, the
+    /// `<xf>` bytes are patched, and everything else is kept. `None` if the
+    /// format's bytes cannot be patched.
+    fn add_over(&mut self, xf: u32, orig: &Style, style: &Style) -> Option<u32> {
+        let old = *self.xfs.get(xf as usize)?;
+        let new = Xf {
+            num_fmt: if style.number_format == orig.number_format {
+                old.num_fmt
+            } else {
+                self.num_fmt_id(style.number_format.as_deref())
+            },
+            font: if style.font == orig.font {
+                old.font
+            } else {
+                let font = self.resolve_font(&style.font);
+                self.font_id(&font, old.font as usize)
+            },
+            fill: if style.fill == orig.fill {
+                old.fill
+            } else {
+                self.fill_id(style.fill)
+            },
+            border: if style.borders == orig.borders {
+                old.border
+            } else {
+                self.border_id(style.borders)
+            },
+        };
+        let raw = self.patch_xf(xf, old, new, orig, style)?;
+        if let Ok(node) = parse_tree(&raw, &Limits::default())
+            && let Some(Key::Xf(x, a, p)) = record_key(XFS, &node, &raw)
+            && let Some(&id) = self.xf_ids.get(&(x, a, p))
+        {
+            return Some(id);
+        }
+        if let Some(&id) = self.patched_xfs.get(&raw) {
+            return Some(id);
+        }
+        let text = String::from_utf8(raw.clone()).ok()?;
+        let id = self.append(XFS, text);
+        self.xfs.push(new);
+        self.patched_xfs.insert(raw, id);
+        Some(id)
+    }
+
+    /// The bytes of cell format `xf` with its indices changed from `old` to
+    /// `new` and its alignment and protection from `orig`'s to `style`'s.
+    /// Existing values are rewritten in place; a missing `<alignment>` or
+    /// `<protection>` is inserted at its schema position.
+    fn patch_xf(&self, xf: u32, old: Xf, new: Xf, orig: &Style, style: &Style) -> Option<Vec<u8>> {
+        let raw = self.xf_raw.get(xf as usize)?;
+        let n = parse_tree(raw, &Limits::default()).ok()?;
+        let mut sets: Vec<(&str, String)> = Vec::new();
+        for (o, v, id_attr, apply) in [
+            (old.num_fmt, new.num_fmt, "numFmtId", "applyNumberFormat"),
+            (old.font, new.font, "fontId", "applyFont"),
+            (old.fill, new.fill, "fillId", "applyFill"),
+            (old.border, new.border, "borderId", "applyBorder"),
+        ] {
+            if o != v {
+                sets.push((id_attr, v.to_string()));
+                sets.push((apply, "1".into()));
+            }
+        }
+        let align = (style.align != orig.align).then_some(style.align);
+        let protection = (style.protection != orig.protection).then_some(style.protection);
+        if align.is_some() {
+            sets.push(("applyAlignment", "1".into()));
+        }
+        if protection.is_some() {
+            sets.push(("applyProtection", "1".into()));
+        }
+        let mut splices = attr_splices(raw, 0, &sets)?;
+        let p = match n.name.find(':') {
+            Some(colon) => &n.name[..=colon],
+            None => "",
+        };
+        // New children: (offset, bytes) in schema order.
+        let mut inserts: Vec<(usize, String)> = Vec::new();
+        let after_start = n.open_end;
+        let existing_align = n.child("alignment");
+        if let Some(a) = align {
+            match existing_align {
+                Some(node) => {
+                    splices.extend(attr_splices(raw, node.start, &align_sets(&orig.align, &a))?)
+                }
+                None => inserts.push((after_start, alignment_xml(p, &a))),
+            }
+        }
+        if let Some(pr) = protection {
+            match n.child("protection") {
+                Some(node) => splices.extend(attr_splices(
+                    raw,
+                    node.start,
+                    &[("locked", bit(pr.locked)), ("hidden", bit(pr.hidden))],
+                )?),
+                None => {
+                    let at = existing_align.map_or(after_start, |a| a.end);
+                    inserts.push((at, protection_xml(p, &pr)));
+                }
+            }
+        }
+        if n.empty && !inserts.is_empty() {
+            // `<xf .../>` becomes `<xf ...>children</xf>`.
+            let close = raw.get(..n.open_end)?.iter().rposition(|&b| b == b'/')?;
+            let children: String = inserts.drain(..).map(|(_, x)| x).collect();
+            splices.push((
+                close,
+                n.open_end,
+                format!(">{children}</{}>", n.name).into_bytes(),
+            ));
+        }
+        splices.extend(inserts.into_iter().map(|(at, x)| (at, at, x.into_bytes())));
+        apply_splices(raw, splices)
+    }
+
     /// Font 0 as the model reads it; Calibri 11 before there is one.
     fn base_font(&self) -> Font {
         self.font_models
@@ -1691,30 +1949,48 @@ impl Styles {
         }
     }
 
-    /// Font 0's children that `font` keeps: everything the model does not
-    /// describe, except the theme `scheme` when the name changes.
-    fn font_extras(&self, font: &Font) -> Vec<&[u8]> {
-        let renamed = font.name != self.base_font().name;
-        self.font_base
+    /// The namespace declarations and the children that a new `font` copies
+    /// from font `from`: everything the model does not describe, except the
+    /// theme `scheme` when the name changes.
+    fn font_extras(&self, font: &Font, from: usize) -> (String, Vec<Vec<u8>>) {
+        let Some(raw) = self.font_raw.get(from) else {
+            return (String::new(), Vec::new());
+        };
+        let Ok(node) = parse_tree(raw, &Limits::default()) else {
+            return (String::new(), Vec::new());
+        };
+        let renamed = self.font_models.get(from).map(|f| &f.name) != Some(&font.name);
+        let ns = node
+            .attrs
             .iter()
-            .filter(|(name, _)| !MODELED_FONT.contains(&name.as_str()))
-            .filter(|(name, _)| !(renamed && name == "scheme"))
-            .map(|(_, raw)| raw.as_slice())
-            .collect()
+            .filter(|(k, _)| k == "xmlns" || k.starts_with("xmlns:"))
+            .map(|(k, v)| format!(r#" {k}="{}""#, escape_attr(v)))
+            .collect();
+        let extras = node
+            .children
+            .iter()
+            .filter(|c| !MODELED_FONT.contains(&c.local()))
+            .filter(|c| !(renamed && c.local() == "scheme"))
+            .map(|c| c.raw(raw).to_vec())
+            .collect();
+        (ns, extras)
     }
 
-    fn font_id(&mut self, font: &Font) -> u32 {
-        let sig = self.font_extras(font).concat();
+    /// The font equal to `font` that takes its other children from font
+    /// `from`, appended if there is none.
+    fn font_id(&mut self, font: &Font, from: usize) -> u32 {
+        let sig = self.font_extras(font, from).1.concat();
         match self.font_ids.get(&(format!("{font:?}"), sig)) {
             Some(&id) => id,
-            None => self.add_font(font),
+            None => self.add_font(font, from),
         }
     }
 
-    /// Appends `font`: its modeled children, then font 0's other children.
-    fn add_font(&mut self, font: &Font) -> u32 {
+    /// Appends `font`: its modeled children, then font `from`'s others.
+    fn add_font(&mut self, font: &Font, from: usize) -> u32 {
+        let (ns, extras) = self.font_extras(font, from);
         let p = &self.prefix;
-        let mut xml = format!("<{p}font{}>", self.font_namespaces);
+        let mut xml = format!("<{p}font{ns}>");
         for (on, name) in [
             (font.bold, "b"),
             (font.italic, "i"),
@@ -1738,7 +2014,7 @@ impl Styles {
         if let Some(name) = &font.name {
             xml.push_str(&format!(r#"<{p}name val="{}"/>"#, escape_attr(name)));
         }
-        for raw in self.font_extras(font) {
+        for raw in &extras {
             xml.push_str(&String::from_utf8_lossy(raw));
         }
         xml.push_str(&format!("</{p}font>"));
@@ -1842,36 +2118,10 @@ impl Styles {
         } else {
             xml.push('>');
             if has_align {
-                xml.push_str(&format!("<{p}alignment"));
-                if let Some(h) = align.h {
-                    xml.push_str(&format!(r#" horizontal="{}""#, h.as_str()));
-                }
-                if let Some(v) = align.v {
-                    xml.push_str(&format!(r#" vertical="{}""#, v.as_str()));
-                }
-                if align.rotation != 0 {
-                    xml.push_str(&format!(r#" textRotation="{}""#, align.rotation));
-                }
-                if align.wrap {
-                    xml.push_str(r#" wrapText="1""#);
-                }
-                if align.indent != 0 {
-                    xml.push_str(&format!(r#" indent="{}""#, align.indent));
-                }
-                if align.shrink {
-                    xml.push_str(r#" shrinkToFit="1""#);
-                }
-                xml.push_str("/>");
+                xml.push_str(&alignment_xml(p, &align));
             }
             if has_protection {
-                xml.push_str(&format!("<{p}protection"));
-                if !protection.locked {
-                    xml.push_str(r#" locked="0""#);
-                }
-                if protection.hidden {
-                    xml.push_str(r#" hidden="1""#);
-                }
-                xml.push_str("/>");
+                xml.push_str(&protection_xml(p, &protection));
             }
             xml.push_str(&format!("</{p}xf>"));
         }
@@ -2106,7 +2356,7 @@ mod tests {
     #[test]
     fn equality_ignores_origin() {
         let mut read = Style::new().bold();
-        read.origin = Some(7);
+        read.origin = Some(Origin { sheet: 1, xf: 7 });
         assert_eq!(read, Style::new().bold());
     }
 
@@ -2283,7 +2533,7 @@ mod tests {
     #[test]
     fn read_style_remembers_its_origin() {
         let s = rich();
-        assert_eq!(s.get(3).unwrap().origin, Some(3));
+        assert_eq!(s.get(3).unwrap().origin.map(|o| o.xf), Some(3));
         assert_eq!(s.get(5), None);
     }
 
@@ -2450,6 +2700,142 @@ mod tests {
         for xf in 0..5 {
             assert_eq!(again.get(xf), rich().get(xf), "{xf}");
         }
+    }
+
+    /// Cell formats and a font carrying what the model does not describe.
+    const ODD: &str = concat!(
+        r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+        r#"<fonts count="2"><font><sz val="11"/><name val="Calibri"/><family val="2"/><scheme val="minor"/></font>"#,
+        r#"<font><vertAlign val="superscript"/><sz val="11"/><name val="Calibri"/><family val="2"/><scheme val="minor"/></font></fonts>"#,
+        r#"<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>"#,
+        r#"<fill><gradientFill degree="90"><stop position="0"><color rgb="FFFFFFFF"/></stop><stop position="1"><color theme="4"/></stop></gradientFill></fill></fills>"#,
+        r#"<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"#,
+        r#"<cellStyleXfs count="4"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/><xf/><xf/><xf/></cellStyleXfs>"#,
+        r#"<cellXfs count="4">"#,
+        r#"<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>"#,
+        r#"<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="3" quotePrefix="1"><alignment horizontal="left" readingOrder="2"/></xf>"#,
+        r#"<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFill="1"/>"#,
+        r#"<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" pivotButton="1" />"#,
+        r#"</cellXfs></styleSheet>"#
+    );
+
+    fn odd() -> Styles {
+        Styles::parse(ODD.as_bytes(), &Limits::default()).unwrap()
+    }
+
+    fn xf_text(s: &Styles, xf: u32) -> String {
+        String::from_utf8_lossy(&s.xf_raw[xf as usize]).into_owned()
+    }
+
+    #[test]
+    fn unchanged_style_keeps_xf() {
+        let mut s = odd();
+        for xf in 0..4 {
+            let st = s.get(xf).unwrap();
+            assert_eq!(s.add(&st), xf);
+        }
+        assert!(!s.is_dirty());
+        assert_eq!(s.to_xml(), ODD.as_bytes());
+    }
+
+    #[test]
+    fn changed_style_preserves_unknown_attrs() {
+        let mut s = odd();
+        let st = s.get(1).unwrap().bold();
+        let id = s.add(&st);
+        assert_eq!(id, 4);
+        let x = xf_text(&s, id);
+        assert!(x.contains(r#"xfId="3" quotePrefix="1""#), "{x}");
+        assert!(
+            x.contains(r#"<alignment horizontal="left" readingOrder="2"/>"#),
+            "{x}"
+        );
+        assert!(
+            x.contains(r#"fontId="2""#) && x.contains(r#"applyFont="1""#),
+            "{x}"
+        );
+        assert_eq!(s.get(id), Some(st.clone()));
+        // The same change again finds the patched format.
+        assert_eq!(s.add(&st), id);
+        // Alignment changes are patched into the existing element.
+        let wrapped = s.get(1).unwrap().wrap().v_align(VAlign::Center);
+        let id = s.add(&wrapped);
+        let x = xf_text(&s, id);
+        assert!(
+            x.contains(
+                r#"<alignment horizontal="left" readingOrder="2" vertical="center" wrapText="1"/>"#
+            ),
+            "{x}"
+        );
+        assert_eq!(s.get(id), Some(wrapped));
+        let again = Styles::parse(&s.to_xml(), &Limits::default()).unwrap();
+        assert_eq!(again.get(id).unwrap().align.v, Some(VAlign::Center));
+    }
+
+    #[test]
+    fn changed_style_inserts_missing_children() {
+        let mut s = odd();
+        let mut st = s.get(3).unwrap().v_align(VAlign::Top).locked(false);
+        st.protection.hidden = true;
+        let id = s.add(&st);
+        assert_eq!(
+            xf_text(&s, id),
+            r#"<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" pivotButton="1" applyAlignment="1" applyProtection="1" ><alignment vertical="top"/><protection locked="0" hidden="1"/></xf>"#
+        );
+        assert_eq!(s.get(id), Some(st));
+        // Protection alone goes after an existing alignment.
+        let st = s.get(1).unwrap().locked(false);
+        let id = s.add(&st);
+        let x = xf_text(&s, id);
+        assert!(
+            x.ends_with(
+                r#"<alignment horizontal="left" readingOrder="2"/><protection locked="0"/></xf>"#
+            ),
+            "{x}"
+        );
+        assert_eq!(s.get(id), Some(st));
+    }
+
+    #[test]
+    fn changed_style_keeps_gradient_and_font_details() {
+        let mut s = odd();
+        let read = s.get(2).unwrap();
+        assert_eq!(read.fill, Fill::Other);
+        let st = read.italic();
+        let id = s.add(&st);
+        let x = xf_text(&s, id);
+        assert!(x.contains(r#"fillId="2""#), "gradient kept: {x}");
+        let font =
+            String::from_utf8_lossy(&s.font_raw[s.xfs[id as usize].font as usize]).into_owned();
+        assert!(
+            font.contains(r#"<vertAlign val="superscript"/>"#) && font.contains("<i/>"),
+            "{font}"
+        );
+        assert!(
+            font.contains("scheme"),
+            "same name keeps the scheme: {font}"
+        );
+        assert_eq!(s.get(id), Some(st));
+        // The untouched part of the sheet keeps its bytes.
+        let out = String::from_utf8(s.to_xml()).unwrap();
+        assert_eq!(section(&out, "fills"), section(ODD, "fills"));
+        let old = section(ODD, "cellXfs");
+        let body = &old[old.find('>').unwrap() + 1..old.rfind("</").unwrap()];
+        assert!(section(&out, "cellXfs").contains(body));
+    }
+
+    #[test]
+    fn foreign_origin_is_ignored() {
+        let mut a = odd();
+        let mut b = odd();
+        let st = a.get(1).unwrap().bold();
+        let id = b.add(&st);
+        let x = xf_text(&b, id);
+        assert!(
+            !x.contains("quotePrefix"),
+            "built fresh in another sheet: {x}"
+        );
+        assert_eq!(a.add(&st), 4);
     }
 
     #[test]

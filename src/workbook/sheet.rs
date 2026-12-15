@@ -370,9 +370,15 @@ impl<'a> WorksheetMut<'a> {
     /// font features of the default font (its family, for instance) carry
     /// over. An identical existing font, fill, border or format is reused;
     /// otherwise one is appended. A [`Fill::Other`](crate::Fill::Other)
-    /// (a gradient, say) cannot be written this way and gives no fill. To
-    /// copy a format exactly, use [`set_style_id`](Self::set_style_id) with
-    /// another cell's [`Cell::style`].
+    /// (a gradient, say) cannot be written this way and gives no fill.
+    ///
+    /// A style read with [`Workbook::style`] from this workbook remembers
+    /// its format: written back unchanged it is that format; changed, it
+    /// becomes a copy of that format with only the changed parts replaced,
+    /// so what `Style` does not describe (a gradient fill, a superscript
+    /// font, unknown attributes) is kept. To copy a format exactly, use
+    /// [`set_style_id`](Self::set_style_id) with another cell's
+    /// [`Cell::style`].
     ///
     /// # Errors
     ///

@@ -277,3 +277,38 @@ fn full_style_model_accepted() {
     s.set_style("C1", &vertical).unwrap();
     accept(&wb.to_bytes().unwrap(), "full-style.xlsx");
 }
+
+#[test]
+#[ignore = "needs desktop Excel; EXCEL_ACCEPT=1"]
+fn excel_accepts_read_modify_write_styles() {
+    use xlsx_intact::VAlign;
+    for file in ["styled.xlsx"] {
+        let mut wb = Workbook::open(fixture(file)).unwrap();
+        let name = wb.sheet_names()[0].clone();
+        let cells: Vec<_> = wb
+            .sheet(&name)
+            .unwrap()
+            .cells()
+            .filter_map(Result::ok)
+            .filter(|c| c.style != 0)
+            .take(20)
+            .collect();
+        assert!(!cells.is_empty(), "{file} has styled cells");
+        for (i, c) in cells.iter().enumerate() {
+            let read = wb.style(c.style).unwrap();
+            let changed = match i % 3 {
+                0 => read.bold().wrap(),
+                1 => read.v_align(VAlign::Top).locked(false),
+                _ => read.italic().fill(Color::Rgb(Rgb(255, 230, 153))),
+            };
+            let at = format!("Z{}", i + 1);
+            wb.sheet_mut(&name)
+                .unwrap()
+                .set(at.as_str(), "rmw")
+                .unwrap()
+                .set_style(at.as_str(), &changed)
+                .unwrap();
+        }
+        accept(&wb.to_bytes().unwrap(), &format!("rmw-{file}"));
+    }
+}

@@ -1139,3 +1139,56 @@ fn dangling_calc_chain_relationship_is_dropped() {
             .any(|r| r.rel_type.ends_with("/calcChain"))
     );
 }
+
+#[test]
+fn read_modify_write_bold_keeps_format() {
+    let mut wb = Workbook::new();
+    let styles = crate::test_support::RICH_STYLES.replacen(
+        r#"<alignment vertical="center" indent="2"/>"#,
+        r#"<alignment vertical="center" indent="2" readingOrder="2"/>"#,
+        1,
+    );
+    wb.pkg
+        .set_part("xl/styles.xml", styles.into_bytes(), None)
+        .unwrap();
+    wb.sheet_mut("Sheet1")
+        .unwrap()
+        .set("A1", "kaynak")
+        .unwrap()
+        .set_style_id("A1", 1)
+        .unwrap();
+    let read = wb
+        .style(wb.sheet("Sheet1").unwrap().cell("A1").unwrap().style)
+        .unwrap();
+    assert_eq!(read.font.name.as_deref(), Some("Arial"));
+    wb.sheet_mut("Sheet1")
+        .unwrap()
+        .set("B1", "kalın")
+        .unwrap()
+        .set_style("B1", &read.clone().bold())
+        .unwrap()
+        .set("C1", "aynı")
+        .unwrap()
+        .set_style("C1", &read)
+        .unwrap();
+    let out = wb.to_bytes().unwrap();
+    let wb = Workbook::from_bytes(out).unwrap();
+    let s = wb.sheet("Sheet1").unwrap();
+    assert_eq!(s.cell("A1").unwrap().style, 1);
+    assert_eq!(
+        s.cell("C1").unwrap().style,
+        1,
+        "unchanged style reuses xf 1"
+    );
+    let b1 = s.cell("B1").unwrap().style;
+    assert_eq!(b1, 2);
+    let st = wb.style(b1).unwrap();
+    assert!(st.font.bold);
+    assert_eq!(st.font.size, Some(16.0));
+    assert_eq!(st, read.bold());
+    let styles = part_text(&wb, "xl/styles.xml");
+    assert!(
+        styles.contains(r#"<xf numFmtId="0" fontId="2" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1" applyProtection="1"><alignment vertical="center" indent="2" readingOrder="2"/><protection locked="0"/></xf>"#),
+        "{styles}"
+    );
+}
