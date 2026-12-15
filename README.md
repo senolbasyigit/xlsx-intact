@@ -1,0 +1,394 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/senolbasyigit/xlsx-intact/main/assets/banner.svg" alt="xlsx-intact — edit Excel files in Rust without breaking what you didn't touch" width="100%">
+</p>
+
+<p align="center">
+  <a href="https://crates.io/crates/xlsx-intact"><img src="https://img.shields.io/crates/v/xlsx-intact?style=for-the-badge&logo=rust&logoColor=white&color=f74c00" alt="crates.io"></a>
+  <a href="https://docs.rs/xlsx-intact"><img src="https://img.shields.io/docsrs/xlsx-intact?style=for-the-badge&logo=docs.rs&color=33d17a" alt="docs.rs"></a>
+  <a href="https://github.com/senolbasyigit/xlsx-intact/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/senolbasyigit/xlsx-intact/ci.yml?branch=main&style=for-the-badge&logo=github&label=CI" alt="CI"></a>
+  <br>
+  <img src="https://img.shields.io/badge/unsafe-forbidden-58a6ff?style=for-the-badge" alt="unsafe forbidden">
+  <img src="https://img.shields.io/badge/dependencies-1-7ee8a6?style=for-the-badge" alt="one dependency">
+  <img src="https://img.shields.io/badge/MSRV-1.88-ffb35c?style=for-the-badge&logo=rust" alt="MSRV 1.88">
+  <img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue?style=for-the-badge" alt="MIT or Apache-2.0">
+</p>
+
+<h3 align="center">Read, create and <em>edit</em> Excel <code>.xlsx</code> and <code>.xlsm</code> files in Rust —<br>and keep every macro, chart, pivot table and format you didn't touch.</h3>
+
+---
+
+## 🤔 Why another Excel crate?
+
+Because "open the file, change three cells, save it" should not damage the
+file.
+
+Somebody built that workbook over years: VBA buttons, pivot tables, charts,
+conditional formats, a hidden sheet full of lookups, names nobody remembers.
+Your program only needs to fill in this week's numbers. Most libraries
+**read** the file into their own object model and **write a brand-new file**
+from that model when you save. Whatever the model doesn't understand can be
+changed, re-ordered or lost, and the next person who opens the file finds a
+broken report.
+
+**`xlsx-intact` does not rebuild the file. It patches it.**
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/senolbasyigit/xlsx-intact/main/assets/how-it-works.svg" alt="On save, only the edited worksheet is patched; the VBA project, charts, pivot tables and unknown parts are copied byte for byte" width="100%">
+</p>
+
+- ✏️ **Only what you edit changes.** The cells you set are spliced into the
+  worksheet XML in place; every other byte of that sheet stays as it was.
+- 🧱 **Everything else is copied byte for byte.** Untouched ZIP entries keep
+  their original compressed data and records. VBA projects, charts,
+  drawings, pivot tables, comments, custom XML and parts this crate has
+  never heard of survive the round trip.
+- 🪞 **Open + save with no edits gives back the identical file.** Not an
+  equivalent one: the same bytes.
+- ✅ **Excel opens the result without a repair prompt.** The acceptance
+  suite opens every kind of file this crate writes in desktop Excel and
+  fails on any repair dialog.
+
+## ⚡ Quick start
+
+```toml
+[dependencies]
+xlsx-intact = "0.1"
+```
+
+```rust,no_run
+use xlsx_intact::{CellValue, Workbook};
+
+fn main() -> xlsx_intact::Result<()> {
+    let mut wb = Workbook::open("sales-report.xlsm")?;
+
+    // read
+    if let CellValue::Number(total) = wb.sheet("Summary")?.cell("B7")?.value {
+        println!("last week: {total}");
+    }
+
+    // write
+    wb.sheet_mut("Summary")?
+        .set("B8", 1388.0)?
+        .set("C8", "updated by the nightly job")?
+        .set_formula("B9", "SUM(B2:B8)")?;
+
+    // save: macros, charts, pivots and everything else stay exactly as they were
+    wb.save()?;
+    Ok(())
+}
+```
+
+## 🆚 How it compares
+
+The Rust ecosystem has excellent Excel crates. They solve different
+problems, so pick the one that fits yours:
+
+| | **xlsx-intact** | [calamine](https://crates.io/crates/calamine) | [rust_xlsxwriter](https://crates.io/crates/rust_xlsxwriter) | [umya-spreadsheet](https://crates.io/crates/umya-spreadsheet) |
+|---|:---:|:---:|:---:|:---:|
+| Read existing files | ✅ `.xlsx` `.xlsm` | ✅ `.xlsx` `.xlsm` `.xlsb` `.xls` `.ods` | ❌ | ✅ |
+| Create new files | ✅ | ❌ | ✅ | ✅ |
+| Edit an existing file | ✅ | ❌ | ❌ | ✅ |
+| How saving works | **patches the edited cells, copies the rest byte for byte** | — | writes a new file | rewrites the whole file from its model |
+| Open + save without edits | **identical bytes** | — | — | a regenerated file |
+| Parts the library doesn't model (add-ins, custom XML, newer Excel features) | **kept as is** | — | — | depends on the model |
+
+**Pick xlsx-intact** when a human-made workbook has to survive your program:
+templates with macros, reports with pivot tables and charts, files that
+other people keep editing in Excel.
+**Pick calamine** when you only read, especially `.xls`, `.xlsb` or `.ods`.
+**Pick rust_xlsxwriter** when you generate richly formatted new reports
+with charts from scratch.
+
+## 🧭 Feature tour
+
+### 📖 Reading
+
+```rust,no_run
+use xlsx_intact::{CellValue, Workbook};
+
+fn main() -> xlsx_intact::Result<()> {
+    let wb = Workbook::open("staff.xlsx")?;
+    println!("sheets: {:?}", wb.sheet_names());
+
+    let sheet = wb.sheet("Staff")?;
+    if let Some((first, last)) = sheet.used_range() {
+        println!("data in {first}:{last}");
+    }
+
+    // stream every stored cell in document order
+    for cell in sheet.cells() {
+        let cell = cell?; // a cell with an unreadable value is an error; the others still read
+        match &cell.value {
+            CellValue::Text(t) => println!("{}: text {t}", cell.at),
+            CellValue::Number(n) => println!("{}: number {n}", cell.at),
+            CellValue::DateTime(serial) => println!("{}: date serial {serial}", cell.at),
+            CellValue::Bool(b) => println!("{}: {b}", cell.at),
+            CellValue::Error(e) => println!("{}: {}", cell.at, e.as_str()),
+            CellValue::Empty => {}
+            _ => {} // value kinds added by later versions
+        }
+        if let Some(f) = &cell.formula {
+            println!("    formula: ={f}");
+        }
+    }
+
+    // address cells by name, by CellRef or by 0-based (row, column)
+    let b7 = sheet.cell("B7")?;
+    let same = sheet.cell((6u32, 1u16))?;
+    assert_eq!(b7, same);
+    Ok(())
+}
+```
+
+- Text, numbers, booleans, error values (`#DIV/0!`, `#N/A`, …) and dates.
+  A number whose format is a date comes back as `CellValue::DateTime`, an
+  Excel serial day number. Workbooks that use the 1904 date system are
+  converted for you (see `Workbook::is_date1904`).
+- Formulas come back as text, exactly as stored.
+- Each cell carries its format index (`cell.style`), and
+  `Workbook::style(index)` describes that format.
+
+### ✍️ Writing values and formulas
+
+```rust,no_run
+use xlsx_intact::{CellValue, Workbook};
+
+fn main() -> xlsx_intact::Result<()> {
+    let mut wb = Workbook::open("invoice-template.xlsx")?;
+    wb.sheet_mut("Invoice")?
+        .set("B2", "ACME Ltd.")?                   // text
+        .set("B3", 42_i64)?                        // integer
+        .set("B4", 1999.90)?                       // number
+        .set("B5", true)?                          // boolean
+        .set("B6", CellValue::DateTime(46371.0))?  // 2026-12-15
+        .set_formula("B8", "ROUND(B4*1.2, 2)")?    // the leading `=` is optional
+        .clear("B9")?;                             // remove value and formula
+    wb.save_as("invoice-0042.xlsx")?;
+    Ok(())
+}
+```
+
+- A cell you write **keeps its format** (font, fill, borders, number
+  format). Writing a date into a cell that has no date format adds one,
+  without touching the rest of the format.
+- Formulas are written the way Excel stores them: en-US function names and
+  `,` between arguments (`SUM(A1:A3)`), whatever language your Excel shows.
+- After any edit the stale calculation chain is dropped and Excel is asked
+  to recalculate on open, so formulas that depend on your cells show fresh
+  results.
+
+### 🎨 Formatting
+
+```rust,no_run
+use xlsx_intact::{BorderStyle, HAlign, Rgb, Style, Workbook};
+
+fn main() -> xlsx_intact::Result<()> {
+    let mut wb = Workbook::open("report.xlsx")?;
+    let header = Style {
+        bold: true,
+        font_color: Some(Rgb(255, 255, 255)),
+        fill: Some(Rgb(33, 115, 70)),
+        border: Some(BorderStyle::Thin),
+        h_align: Some(HAlign::Center),
+        ..Style::default()
+    };
+    let money = Style {
+        number_format: Some("#,##0.00 \"€\"".into()),
+        ..Style::default()
+    };
+
+    let mut sheet = wb.sheet_mut("Report")?;
+    sheet.set("A1", "Total")?.set_style("A1", &header)?;
+    sheet.set("B1", 15230.5)?.set_style("B1", &money)?;
+
+    // copy an existing cell's exact format, including what `Style` can't express
+    let xf = wb.sheet("Report")?.cell("D5")?.style;
+    wb.sheet_mut("Report")?.set_style_id("D6", xf)?;
+    wb.save()?;
+    Ok(())
+}
+```
+
+New formats are appended to the workbook's style sheet, an identical
+existing format is reused where possible, and the formats already in the
+file are never rewritten.
+
+### 🆕 Creating workbooks
+
+```rust,no_run
+use xlsx_intact::{Style, Workbook};
+
+fn main() -> xlsx_intact::Result<()> {
+    let mut wb = Workbook::new(); // one empty sheet called "Sheet1"
+    wb.sheet_mut("Sheet1")?
+        .set("A1", "Name")?
+        .set_style("A1", &Style { bold: true, ..Style::default() })?;
+
+    let mut leave = wb.add_sheet("Personel İzin")?; // Unicode names welcome
+    leave.set("A1", "Ayşe")?.set("B1", 3_i64)?;
+
+    wb.save_as("new.xlsx")?;
+    Ok(())
+}
+```
+
+Sheet names follow Excel's own rules (at most 31 characters, none of
+`: \ / ? * [ ]`, unique ignoring case), and case is compared the way Excel
+does it in Turkish too: `İzin`, `izin` and `IZIN` are the same sheet.
+
+### 🌐 In memory: uploads, web servers, databases
+
+```rust,no_run
+use xlsx_intact::{Limits, Workbook};
+
+/// Fills in an uploaded workbook and returns the new file's bytes.
+fn fill_template(upload: Vec<u8>) -> xlsx_intact::Result<Vec<u8>> {
+    // every file is untrusted: tighten the limits for user uploads
+    let mut limits = Limits::default();
+    limits.max_part_size = 32 * 1024 * 1024;
+    limits.max_parts = 2_000;
+
+    let mut wb = Workbook::from_bytes_with(upload, limits)?;
+    wb.sheet_mut("Data")?.set("A1", "processed")?;
+    wb.to_bytes() // send it back, store it, attach it to an e-mail
+}
+
+fn main() -> xlsx_intact::Result<()> {
+    let bytes = fill_template(std::fs::read("upload.xlsx")?)?;
+    std::fs::write("processed.xlsx", bytes)?;
+    Ok(())
+}
+```
+
+### 🧯 Errors that tell you where
+
+```rust,no_run
+use xlsx_intact::{ErrorKind, Workbook};
+
+fn main() {
+    let result = Workbook::open("budget.xlsx").and_then(|mut wb| {
+        wb.sheet_mut("2027")?.set("Q12", 1.5e6)?;
+        wb.save()
+    });
+    match result {
+        Ok(()) => println!("saved"),
+        Err(e) => match e.kind() {
+            ErrorKind::Locked(path) => eprintln!("close {} in Excel and try again", path.display()),
+            ErrorKind::NotFound(_) => eprintln!("{e}"), // "not found: no sheet named '2027'"
+            _ => eprintln!("{e}"), // e.g. "Sheet '2027' > cell Q12: invalid input: ..."
+        },
+    }
+}
+```
+
+- Every error carries its location: `Sheet 'Staff' > cell C7: corrupt data: …`.
+- Saving is **atomic**: the new file is written next to the target and
+  renamed over it, so a crash never leaves half a workbook behind. If saving
+  fails, the workbook is unchanged and your edits are still pending: retry,
+  or call `discard_edits()`.
+- On Windows, a file held open by Excel is reported as `ErrorKind::Locked`
+  instead of an obscure OS error.
+
+### 🧩 Macros
+
+```rust,no_run
+use xlsx_intact::Workbook;
+
+fn main() -> xlsx_intact::Result<()> {
+    let mut wb = Workbook::open("tool.xlsm")?;
+    assert!(wb.has_vba());
+    wb.sheet_mut("Input")?.set("B2", "2026-Q4")?;
+    wb.save()?; // the VBA project is copied byte for byte; the buttons keep working
+    Ok(())
+}
+```
+
+`save_as` refuses to write a macro workbook under `.xlsx` (or a plain one
+under `.xlsm`), because Excel would refuse to open it.
+
+## 🛡️ Built to be trusted with other people's files
+
+- **`#![forbid(unsafe_code)]`** and a single dependency
+  ([`miniz_oxide`](https://crates.io/crates/miniz_oxide) for deflate). The
+  ZIP container, the XML reader and writer and the OOXML package layer are
+  this crate's own, small, auditable code.
+- **Untrusted input never panics.** Size, count and nesting limits
+  (`Limits`) stop zip bombs and absurd sheet or relationship counts, and
+  XML entity declarations are refused, so entity-expansion attacks cannot
+  happen.
+- **Tested against the real thing.** Besides 240+ unit, integration and
+  doc tests, the acceptance suite opens the files this crate writes in
+  desktop Excel and fails on any repair prompt or dialog. During
+  development it was also run against thousands of randomly corrupted
+  workbooks (no panics) and went through an independent code review
+  whose findings were fixed with regression tests.
+
+## 🗺️ Roadmap
+
+`0.1` is the foundation: lossless open, edit and save; values, formulas and
+basic formatting. What comes next:
+
+| Version | Planned |
+|---|---|
+| **0.2** | Full style system (fonts, fills, borders, alignment), merged cells, row and column properties, freeze panes, hyperlinks, comments, defined names, data validation, conditional formatting, page setup, protection |
+| **0.3** | Excel tables, images, shapes, charts, sparklines, themes |
+| **0.4** | VBA: read, export `.bas`, generate from source, replace modules, convert `.xlsx` ↔ `.xlsm` |
+| **0.5** | Formula parser; insert and delete rows and columns with references shifted |
+| **0.6** | Calculation engine |
+| **0.7** | Reading `.xlsb`, `.xls` and `.ods` |
+| **0.8** | Pivot tables, external connections, slicers |
+
+### Not in 0.1 yet
+
+- Calculating formulas. Excel recalculates them on open; a workbook set to
+  *manual* calculation keeps the old results until you press F9.
+- Inserting or deleting rows and columns; creating charts; writing VBA.
+- `.xls`, `.xlsb`, `.ods`, or converting between `.xlsx` and `.xlsm`.
+- Changing the value of a table header cell, an array formula cell or the
+  first cell of a shared formula (their format can be changed).
+- The formula text of the other cells of a shared formula (they read as
+  `formula: None`).
+- Every formatting property in `Style`: font name and size, theme colors,
+  pattern fills, per-side borders, vertical alignment and protection come
+  in 0.2. Until then `set_style_id` copies any existing format exactly.
+- Moving a ZIP entry with a 32-bit offset past 4 GiB while editing (returns
+  `Unsupported`; the workbook is unchanged).
+
+## ❓ FAQ
+
+**How do I edit an existing Excel file in Rust without losing formatting?**
+Open it with `Workbook::open`, change cells with `sheet_mut(...)?.set(...)`
+and call `save()`. Only the cells you set change; formats, formulas and
+everything else in the file stay as they were.
+
+**Will my VBA macros survive?**
+Yes. The VBA project is copied byte for byte, and an `.xlsm` saved as
+`.xlsm` stays a macro workbook.
+
+**Does it calculate formulas?**
+Not yet (planned for 0.6). It writes the formula and makes Excel
+recalculate the workbook when it is opened.
+
+**Is it safe for files uploaded by users?**
+That is what it was designed for: no `unsafe`, no panics on malformed
+input, and configurable limits for size, part count and XML depth.
+
+**Does it run on Linux and macOS?**
+Yes. It is plain Rust with no system dependencies, and CI runs the tests on
+Linux, macOS and Windows. Only the Excel acceptance tests need Windows with
+desktop Excel.
+
+## 🛠️ Development
+
+```sh
+cargo test                               # unit, integration and doc tests
+EXCEL_ACCEPT=1 cargo test -- --ignored   # Windows + desktop Excel: open every written file in Excel
+```
+
+The tests and their fixtures live in the repository and are not part of
+the published crate. Issues and pull requests are welcome.
+
+## 📄 License
+
+Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE),
+at your option.

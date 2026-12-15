@@ -1,0 +1,17 @@
+[package]
+name = "xlsx-intact"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/senolbasyigit/xlsx-intact"
+homepage = "https://github.com/senolbasyigit/xlsx-intact"
+documentation = "https://docs.rs/xlsx-intact"
+description = "Read, create and edit Excel .xlsx/.xlsm files without losing what you did not touch: untouched parts, VBA macros, charts and pivot tables are kept byte for byte."
+keywords = ["excel", "xlsx", "xlsm", "spreadsheet", "office"]
+categories = ["parser-implementations", "encoding"]
+readme = "README.md"
+exclude = ["/.github", "/assets", "/docs", "/spike", "/tools", "/tests", "/.gitattributes"]
+
+[dependencies]
+miniz_oxide = "0.9.1"

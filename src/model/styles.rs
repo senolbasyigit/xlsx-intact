@@ -1,0 +1,1536 @@
+//! The style sheet (`xl/styles.xml`, ECMA-376 Part 1 §18.8): date detection,
+//! reading a cell's style and appending new styles without disturbing the
+//! existing ones.
+
+use crate::xml::{Event, Tag, XmlReader, escape_attr, raw_attrs};
+use crate::{Error, Limits, Result};
+use std::collections::{HashMap, HashSet};
+
+/// An opaque RGB color.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Rgb(pub u8, pub u8, pub u8);
+
+/// A border drawn on all four sides of a cell.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum BorderStyle {
+    /// Thin line.
+    Thin,
+    /// Medium line.
+    Medium,
+    /// Thick line.
+    Thick,
+}
+
+/// Horizontal alignment.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum HAlign {
+    /// Left-aligned.
+    Left,
+    /// Centered.
+    Center,
+    /// Right-aligned.
+    Right,
+}
+
+/// The formatting of a cell, as far as this crate models it.
+///
+/// `Style::default()` is the workbook's default cell format.
+///
+/// This is a deliberately small model: bold, italic, RGB font color, solid
+/// RGB fill, number format, a uniform border, horizontal alignment and
+/// wrapping. It cannot express font names and sizes, theme colors, pattern
+/// fills, per-side borders, vertical alignment, indents or protection, and
+/// reading a format into a `Style` drops them (see
+/// [`WorksheetMut::set_style`](crate::WorksheetMut::set_style) and
+/// [`set_style_id`](crate::WorksheetMut::set_style_id)). Version 0.2 will
+/// redesign it, so expect this type to change.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Style {
+    /// Bold font.
+    pub bold: bool,
+    /// Italic font.
+    pub italic: bool,
+    /// Font color; `None` keeps the default font's color.
+    pub font_color: Option<Rgb>,
+    /// Solid fill color.
+    pub fill: Option<Rgb>,
+    /// Number format code such as `"0.00"` or `"dd.mm.yyyy"`; `None` is General.
+    /// `Some("General")` maps to the General format too, so reading the style
+    /// back gives `None`.
+    pub number_format: Option<String>,
+    /// Border on all four sides.
+    pub border: Option<BorderStyle>,
+    /// Horizontal alignment.
+    pub h_align: Option<HAlign>,
+    /// Wrap text.
+    pub wrap: bool,
+}
+
+/// Built-in number formats (§18.8.30) that have a fixed format code.
+const BUILTIN_FORMATS: [(u32, &str); 28] = [
+    (0, "General"),
+    (1, "0"),
+    (2, "0.00"),
+    (3, "#,##0"),
+    (4, "#,##0.00"),
+    (9, "0%"),
+    (10, "0.00%"),
+    (11, "0.00E+00"),
+    (12, "# ?/?"),
+    (13, "# ??/??"),
+    (14, "mm-dd-yy"),
+    (15, "d-mmm-yy"),
+    (16, "d-mmm"),
+    (17, "mmm-yy"),
+    (18, "h:mm AM/PM"),
+    (19, "h:mm:ss AM/PM"),
+    (20, "h:mm"),
+    (21, "h:mm:ss"),
+    (22, "m/d/yy h:mm"),
+    (37, "#,##0 ;(#,##0)"),
+    (38, "#,##0 ;[Red](#,##0)"),
+    (39, "#,##0.00;(#,##0.00)"),
+    (40, "#,##0.00;[Red](#,##0.00)"),
+    (45, "mm:ss"),
+    (46, "[h]:mm:ss"),
+    (47, "mmss.0"),
+    (48, "##0.0E+0"),
+    (49, "@"),
+];
+
+/// Whether built-in format `id` displays a date or time. Ids with a fixed
+/// code go through [`is_date_format`], so 14–22, 45 and 47 are dates while
+/// 46 (`[h]:mm:ss`, a duration, spec §7.3) is not; the locale-dependent ids
+/// without a fixed code (27–36, 50–58) are dates.
+fn is_builtin_date(id: u32) -> bool {
+    match BUILTIN_FORMATS.iter().find(|(i, _)| *i == id) {
+        Some((_, code)) => is_date_format(code),
+        None => matches!(id, 27..=36 | 50..=58),
+    }
+}
+
+/// Whether a custom number format code shows a date or time.
+///
+/// Only the first section (before `;`) counts. Quoted text, `\x` escapes,
+/// `_x` / `*x` padding and bracketed parts (`[Red]`, `[$-41F]`) are skipped;
+/// any remaining `d y m h s` makes it a date. A bracketed elapsed-time token
+/// (`[h]`, `[mm]`, `[ss]`) marks a duration, which is not a date.
+fn is_date_format(code: &str) -> bool {
+    let b = code.as_bytes();
+    let mut found = false;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b';' => break,
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += 1;
+                }
+            }
+            // The next byte is literal (or a padding character); a multi-byte
+            // character leaves only non-ASCII bytes, which match nothing.
+            b'\\' | b'_' | b'*' => i += 1,
+            b'[' => {
+                let start = i + 1;
+                while i < b.len() && b[i] != b']' {
+                    i += 1;
+                }
+                let inner = &b[start.min(i)..i];
+                let elapsed = !inner.is_empty()
+                    && b"hms"
+                        .iter()
+                        .any(|&t| inner.iter().all(|c| c.to_ascii_lowercase() == t));
+                if elapsed {
+                    return false;
+                }
+            }
+            c if matches!(c.to_ascii_lowercase(), b'd' | b'y' | b'm' | b'h' | b's') => {
+                found = true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Children of `styleSheet` in schema order (CT_Stylesheet).
+const ORDER: [&str; 11] = [
+    "numFmts",
+    "fonts",
+    "fills",
+    "borders",
+    "cellStyleXfs",
+    "cellXfs",
+    "cellStyles",
+    "dxfs",
+    "tableStyles",
+    "colors",
+    "extLst",
+];
+
+/// The sections `add` appends to: (section, item, index in `ORDER`).
+const SECTIONS: [(&str, &str, usize); 5] = [
+    ("numFmts", "numFmt", 0),
+    ("fonts", "font", 1),
+    ("fills", "fill", 2),
+    ("borders", "border", 3),
+    ("cellXfs", "xf", 5),
+];
+const NUM_FMTS: usize = 0;
+const FONTS: usize = 1;
+const FILLS: usize = 2;
+const BORDERS: usize = 3;
+const XFS: usize = 4;
+
+/// Levels of the element tree kept: styleSheet > section > item > child >
+/// grandchild (`fill > patternFill > fgColor`). Deeper content is only
+/// carried along as bytes.
+const TREE_DEPTH: usize = 5;
+
+/// An element of the kept tree with its byte range in the source.
+#[derive(Debug)]
+struct Node {
+    /// Qualified name as written.
+    name: String,
+    attrs: Vec<(String, String)>,
+    /// Offset of the opening `<`.
+    start: usize,
+    /// Just past the start tag.
+    open_end: usize,
+    /// Offset of the end tag (`open_end` for an empty element).
+    close_start: usize,
+    /// Just past the element.
+    end: usize,
+    empty: bool,
+    children: Vec<Node>,
+}
+
+impl Node {
+    fn from_tag(tag: &Tag<'_>, empty: bool) -> Result<Self> {
+        let mut attrs = Vec::new();
+        for a in tag.attrs() {
+            let (k, v) = a?;
+            attrs.push((String::from_utf8_lossy(k).into_owned(), v.into_owned()));
+        }
+        Ok(Node {
+            name: String::from_utf8_lossy(tag.name).into_owned(),
+            attrs,
+            start: tag.start,
+            open_end: tag.end,
+            close_start: tag.end,
+            end: tag.end,
+            empty,
+            children: Vec::new(),
+        })
+    }
+
+    fn local(&self) -> &str {
+        self.name.rsplit(':').next().unwrap_or(&self.name)
+    }
+
+    fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn child(&self, local: &str) -> Option<&Node> {
+        self.children.iter().find(|c| c.local() == local)
+    }
+
+    fn raw<'a>(&self, src: &'a [u8]) -> &'a [u8] {
+        src.get(self.start..self.end).unwrap_or_default()
+    }
+
+    /// A `<b/>`-style flag: present and not `val="0"`/`"false"`.
+    fn flag(&self, local: &str) -> bool {
+        self.child(local)
+            .is_some_and(|c| !matches!(c.attr("val"), Some("0" | "false")))
+    }
+
+    fn num(&self, attr: &str) -> u32 {
+        self.attr(attr)
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// The start tag rebuilt with `count` set (when given).
+    fn open_tag(&self, count: Option<&str>) -> Vec<u8> {
+        let mut s = format!("<{}", self.name);
+        let mut wrote_count = false;
+        for (k, v) in &self.attrs {
+            let v = match count {
+                Some(c) if k == "count" => {
+                    wrote_count = true;
+                    c
+                }
+                _ => v.as_str(),
+            };
+            s.push_str(&format!(" {k}=\"{}\"", escape_attr(v)));
+        }
+        if let (Some(c), false) = (count, wrote_count) {
+            s.push_str(&format!(" count=\"{c}\""));
+        }
+        s.push('>');
+        s.into_bytes()
+    }
+}
+
+/// The `<xf>` element `raw` with `numFmtId` set to `id` and
+/// `applyNumberFormat` to `1`; every other byte is kept. Values are replaced
+/// in place (keeping their quotes); a missing `numFmtId` is added right after
+/// the element name and a missing `applyNumberFormat` after the last
+/// attribute. `None` when `raw` does not start with a well-formed tag.
+fn set_num_fmt_attrs(raw: &[u8], id: u32) -> Option<Vec<u8>> {
+    let mut r = XmlReader::new(raw, &Limits::default());
+    let tag = loop {
+        match r.next().ok()?? {
+            Event::Start(t) | Event::Empty(t) => break t,
+            Event::Text(_) | Event::Comment | Event::Decl | Event::Pi => {}
+            _ => return None,
+        }
+    };
+    let attrs = raw_attrs(&tag).ok()?;
+    let close = if raw.get(..tag.end)?.ends_with(b"/>") {
+        tag.end - 2
+    } else {
+        tag.end - 1
+    };
+    let name_end = tag.start + 1 + tag.name.len();
+    // (start, end, replacement), applied in order.
+    let mut splices: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    match attrs.iter().find(|a| a.name == b"numFmtId") {
+        Some(a) => splices.push((a.value.start, a.value.end, id.to_string().into_bytes())),
+        None => splices.push((
+            name_end,
+            name_end,
+            format!(r#" numFmtId="{id}""#).into_bytes(),
+        )),
+    }
+    match attrs.iter().find(|a| a.name == b"applyNumberFormat") {
+        Some(a) => splices.push((a.value.start, a.value.end, b"1".to_vec())),
+        None => {
+            let after = attrs
+                .iter()
+                .map(|a| a.value.end + 1)
+                .max()
+                .unwrap_or(name_end)
+                .min(close);
+            splices.push((after, after, br#" applyNumberFormat="1""#.to_vec()));
+        }
+    }
+    splices.sort_by_key(|s| (s.0, s.1));
+    let mut out = Vec::with_capacity(raw.len() + 48);
+    let mut pos = 0;
+    for (start, end, bytes) in splices {
+        out.extend_from_slice(raw.get(pos..start)?);
+        out.extend_from_slice(&bytes);
+        pos = end;
+    }
+    out.extend_from_slice(raw.get(pos..)?);
+    Some(out)
+}
+
+/// Builds the element tree down to [`TREE_DEPTH`] levels.
+fn parse_tree(xml: &[u8], limits: &Limits) -> Result<Node> {
+    fn attach(open: &mut [Node], root: &mut Option<Node>, n: Node) {
+        match open.last_mut() {
+            Some(parent) => parent.children.push(n),
+            None => *root = Some(n),
+        }
+    }
+    let mut r = XmlReader::new(xml, limits);
+    let mut open: Vec<Node> = Vec::new();
+    let mut root = None;
+    // Depth inside an element below the kept levels.
+    let mut skipped = 0usize;
+    loop {
+        let before = r.position();
+        let Some(ev) = r.next()? else { break };
+        match ev {
+            Event::Start(tag) | Event::Empty(tag) => {
+                let empty = matches!(ev, Event::Empty(_));
+                if skipped > 0 || open.len() >= TREE_DEPTH {
+                    for a in tag.attrs() {
+                        a?;
+                    }
+                    skipped += usize::from(!empty);
+                    continue;
+                }
+                let node = Node::from_tag(&tag, empty)?;
+                if empty {
+                    attach(&mut open, &mut root, node);
+                } else {
+                    open.push(node);
+                }
+            }
+            Event::End(_) => {
+                if skipped > 0 {
+                    skipped -= 1;
+                    continue;
+                }
+                let mut n = open
+                    .pop()
+                    .ok_or_else(|| Error::corrupt("unbalanced end tag"))?;
+                n.close_start = before;
+                n.end = r.position();
+                attach(&mut open, &mut root, n);
+            }
+            _ => {}
+        }
+    }
+    root.ok_or_else(|| Error::corrupt("style sheet has no root element"))
+}
+
+/// A color element meaning "automatic": `indexed="64"` or `auto="1"`, alone.
+fn is_auto_color(c: &Node) -> bool {
+    c.children.is_empty()
+        && matches!(
+            c.attrs.as_slice(),
+            [(k, v)] if (k == "indexed" && v == "64") || (k == "auto" && matches!(v.as_str(), "1" | "true"))
+        )
+}
+
+/// Parses `FFRRGGBB` or `RRGGBB`.
+fn parse_rgb(s: &str) -> Option<Rgb> {
+    let hex = match s.len() {
+        8 => s.get(2..)?,
+        6 => s,
+        _ => return None,
+    };
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let v = u32::from_str_radix(hex, 16).ok()?;
+    Some(Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
+}
+
+fn rgb_attr(c: Rgb) -> String {
+    format!("FF{:02X}{:02X}{:02X}", c.0, c.1, c.2)
+}
+
+/// Where a section sits in the source.
+#[derive(Debug, Default)]
+struct Section {
+    /// The element, without its children; `None` when the source lacks it.
+    loc: Option<Node>,
+    /// Number of items, existing and added.
+    items: u32,
+    /// Serialized items to append.
+    new_xml: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Font {
+    bold: bool,
+    italic: bool,
+    color: Option<Rgb>,
+}
+
+/// One cell format, reduced to what [`Style`] models. Also the dedup key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+struct Xf {
+    num_fmt: u32,
+    font: u32,
+    fill: u32,
+    border: u32,
+    h_align: Option<HAlign>,
+    wrap: bool,
+}
+
+/// Attributes an existing `<xf>` may carry and still be reused by `add`.
+const PLAIN_XF_ATTRS: [&str; 11] = [
+    "numFmtId",
+    "fontId",
+    "fillId",
+    "borderId",
+    "xfId",
+    "applyNumberFormat",
+    "applyFont",
+    "applyFill",
+    "applyBorder",
+    "applyAlignment",
+    "applyProtection",
+];
+
+/// The workbook's style sheet.
+///
+/// Parsing keeps the original bytes. [`add`](Self::add) only appends fonts,
+/// fills, borders, number formats and cell formats (creating a missing
+/// section at its schema position); [`to_xml`](Self::to_xml) splices those
+/// into the original bytes, so existing indices and everything else in the
+/// part stay exactly as they were.
+#[derive(Debug)]
+pub(crate) struct Styles {
+    src: Vec<u8>,
+    root: Node,
+    /// (index in `ORDER`, start offset) of the known children of the root.
+    root_children: Vec<(usize, usize)>,
+    /// Namespace prefix of the root including the colon, or empty.
+    prefix: String,
+    has_cell_style_xfs: bool,
+    sections: [Section; 5],
+    num_fmts: Vec<(u32, String)>,
+    fonts: Vec<Font>,
+    fills: Vec<Option<Rgb>>,
+    borders: Vec<Option<BorderStyle>>,
+    xfs: Vec<Xf>,
+    /// The `<xf>` element of each cell format as written (or to be written).
+    xf_raw: Vec<Vec<u8>>,
+    /// Cell formats made by [`with_num_fmt`](Self::with_num_fmt):
+    /// (source format, number format id) to the new format.
+    num_fmt_xfs: HashMap<(u32, u32), u32>,
+    /// Children of font 0 as (local name, bytes); new fonts copy them.
+    font_base: Vec<(String, Vec<u8>)>,
+    /// Bindings local to font 0, needed by its copied children.
+    font_namespaces: String,
+    // Reusable components: only items provably equal to what `add` would
+    // write (same base font, plain xf) are entered; the first one wins.
+    font_ids: HashMap<(bool, bool, Option<Rgb>), u32>,
+    fill_ids: HashMap<Rgb, u32>,
+    border_ids: HashMap<BorderStyle, u32>,
+    xf_ids: HashMap<Xf, u32>,
+    dirty: bool,
+}
+
+/// A minimal style sheet: one font (Calibri 11), the two reserved fills, one
+/// empty border, the Normal cell style and one cell format.
+const DEFAULT_STYLES: &str = concat!(
+    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+    "\r\n",
+    r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+    r#"<fonts count="1"><font><sz val="11"/><name val="Calibri"/><family val="2"/></font></fonts>"#,
+    r#"<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>"#,
+    r#"<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"#,
+    r#"<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>"#,
+    r#"<cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>"#,
+    r#"<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>"#,
+    r#"<dxfs count="0"/><tableStyles count="0" defaultTableStyle="TableStyleMedium2" defaultPivotStyle="PivotStyleLight16"/>"#,
+    "</styleSheet>"
+);
+
+impl Styles {
+    /// Parses the part.
+    ///
+    /// # Errors
+    ///
+    /// `Corrupt` for malformed XML or a root other than `styleSheet`;
+    /// `LimitExceeded` past `limits.max_xml_depth`. The caller adds the part
+    /// name as context.
+    pub(crate) fn parse(xml: &[u8], limits: &Limits) -> Result<Self> {
+        let mut root = parse_tree(xml, limits)?;
+        if root.local() != "styleSheet" {
+            return Err(Error::corrupt(format!(
+                "style sheet root is <{:.64}>, expected <styleSheet>",
+                root.name
+            )));
+        }
+        let mut children = std::mem::take(&mut root.children);
+        let prefix = match root.name.find(':') {
+            Some(colon) => root.name[..=colon].to_owned(),
+            None => String::new(),
+        };
+        let mut s = Styles {
+            src: xml.to_vec(),
+            root,
+            root_children: Vec::new(),
+            prefix,
+            has_cell_style_xfs: false,
+            sections: Default::default(),
+            num_fmts: Vec::new(),
+            fonts: Vec::new(),
+            fills: Vec::new(),
+            borders: Vec::new(),
+            xfs: Vec::new(),
+            xf_raw: Vec::new(),
+            num_fmt_xfs: HashMap::new(),
+            font_base: Vec::new(),
+            font_namespaces: String::new(),
+            font_ids: HashMap::new(),
+            fill_ids: HashMap::new(),
+            border_ids: HashMap::new(),
+            xf_ids: HashMap::new(),
+            dirty: false,
+        };
+        for c in &children {
+            if let Some(o) = ORDER.iter().position(|n| *n == c.local()) {
+                s.root_children.push((o, c.start));
+            }
+        }
+        s.has_cell_style_xfs = children.iter().any(|c| c.local() == "cellStyleXfs");
+        for (k, (section, item, _)) in SECTIONS.iter().enumerate() {
+            let Some(at) = children.iter().position(|c| c.local() == *section) else {
+                continue;
+            };
+            let mut node = children.remove(at);
+            let items: Vec<Node> = std::mem::take(&mut node.children)
+                .into_iter()
+                .filter(|c| c.local() == *item)
+                .collect();
+            s.sections[k].items = u32::try_from(items.len())
+                .map_err(|_| Error::corrupt(format!("too many <{item}> elements")))?;
+            s.sections[k].loc = Some(node);
+            match k {
+                NUM_FMTS => s.read_num_fmts(&items),
+                FONTS => s.read_fonts(&items),
+                FILLS => s.read_fills(&items),
+                BORDERS => s.read_borders(&items),
+                _ => s.read_xfs(&items),
+            }
+        }
+        s.seed_missing();
+        Ok(s)
+    }
+
+    fn read_num_fmts(&mut self, items: &[Node]) {
+        for n in items {
+            if let Some(id) = n.attr("numFmtId").and_then(|v| v.trim().parse().ok()) {
+                let code = n.attr("formatCode").unwrap_or_default().to_owned();
+                self.num_fmts.push((id, code));
+            }
+        }
+    }
+
+    fn read_fonts(&mut self, items: &[Node]) {
+        let src = &self.src;
+        let Some(base) = items.first() else { return };
+        for (name, uri) in &base.attrs {
+            if name == "xmlns" || name.starts_with("xmlns:") {
+                self.font_namespaces
+                    .push_str(&format!(r#" {name}="{}""#, escape_attr(uri)));
+            }
+        }
+        self.font_base = base
+            .children
+            .iter()
+            .map(|c| (c.local().to_owned(), c.raw(src).to_vec()))
+            .collect();
+        // Everything but b, i and color must match font 0 for reuse.
+        let sig = |f: &Node| -> Vec<u8> {
+            f.children
+                .iter()
+                .filter(|c| !matches!(c.local(), "b" | "i" | "color"))
+                .flat_map(|c| c.raw(src).iter().copied())
+                .collect()
+        };
+        let base_sig = sig(base);
+        let base_color = base.child("color").map(|c| c.raw(src));
+        for (i, f) in items.iter().enumerate() {
+            let color_node = f.child("color");
+            let (color, exact_color) = if color_node.map(|c| c.raw(src)) == base_color {
+                (None, true)
+            } else {
+                match color_node.and_then(|c| c.attr("rgb").and_then(parse_rgb)) {
+                    Some(c) => (Some(c), color_node.is_some_and(|n| n.attrs.len() == 1)),
+                    None => (None, false),
+                }
+            };
+            let font = Font {
+                bold: f.flag("b"),
+                italic: f.flag("i"),
+                color,
+            };
+            if exact_color && sig(f) == base_sig {
+                // `items.len()` fits in u32 (checked by the caller).
+                self.font_ids
+                    .entry((font.bold, font.italic, font.color))
+                    .or_insert(i as u32);
+            }
+            self.fonts.push(font);
+        }
+    }
+
+    fn read_fills(&mut self, items: &[Node]) {
+        for (i, f) in items.iter().enumerate() {
+            let pattern = f
+                .child("patternFill")
+                .filter(|p| p.attr("patternType") == Some("solid"));
+            let fg = pattern.and_then(|p| p.child("fgColor"));
+            let solid = fg.and_then(|c| c.attr("rgb")).and_then(parse_rgb);
+            // Reused only when it is exactly what `fill_id` writes: fgColor
+            // with nothing but `rgb` (no tint), bgColor absent or indexed 64.
+            let canonical = pattern.is_some_and(|p| {
+                p.attrs.len() == 1
+                    && p.children.iter().all(|c| match c.local() {
+                        "fgColor" => c.attrs.len() == 1,
+                        "bgColor" => is_auto_color(c),
+                        _ => false,
+                    })
+            }) && f.attrs.is_empty()
+                && f.children.len() == 1;
+            if let (Some(c), true) = (solid, canonical) {
+                self.fill_ids.entry(c).or_insert(i as u32);
+            }
+            self.fills.push(solid);
+        }
+    }
+
+    fn read_borders(&mut self, items: &[Node]) {
+        for (i, b) in items.iter().enumerate() {
+            let side = |name| match b.child(name).and_then(|s| s.attr("style")) {
+                Some("thin") => Some(BorderStyle::Thin),
+                Some("medium") => Some(BorderStyle::Medium),
+                Some("thick") => Some(BorderStyle::Thick),
+                _ => None,
+            };
+            let left = side("left");
+            let all = left.filter(|_| ["right", "top", "bottom"].iter().all(|s| side(s) == left));
+            // Reused only when it is exactly what `border_id` writes: no
+            // border attributes (diagonalUp/Down, outline), sides with only a
+            // style and an automatic color, an empty diagonal, nothing else.
+            let canonical = b.attrs.is_empty()
+                && b.children.iter().all(|c| match c.local() {
+                    "left" | "right" | "top" | "bottom" => {
+                        c.attrs.len() == 1
+                            && match c.children.as_slice() {
+                                [] => true,
+                                [color] => color.local() == "color" && is_auto_color(color),
+                                _ => false,
+                            }
+                    }
+                    "diagonal" => c.attrs.is_empty() && c.children.is_empty(),
+                    _ => false,
+                });
+            if let (Some(style), true) = (all, canonical) {
+                self.border_ids.entry(style).or_insert(i as u32);
+            }
+            self.borders.push(all);
+        }
+    }
+
+    fn read_xfs(&mut self, items: &[Node]) {
+        for (i, x) in items.iter().enumerate() {
+            let align = x.child("alignment");
+            let h_align = match align.and_then(|a| a.attr("horizontal")) {
+                Some("left") => Some(HAlign::Left),
+                Some("center") => Some(HAlign::Center),
+                Some("right") => Some(HAlign::Right),
+                _ => None,
+            };
+            let wrap = matches!(align.and_then(|a| a.attr("wrapText")), Some("1" | "true"));
+            let xf = Xf {
+                num_fmt: x.num("numFmtId"),
+                font: x.num("fontId"),
+                fill: x.num("fillId"),
+                border: x.num("borderId"),
+                h_align,
+                wrap,
+            };
+            let plain_attrs = x
+                .attrs
+                .iter()
+                .all(|(k, _)| PLAIN_XF_ATTRS.contains(&k.as_str()))
+                && matches!(x.attr("xfId"), None | Some("0"));
+            let plain_children = match x.children.as_slice() {
+                [] => true,
+                [a] if a.local() == "alignment" => a.attrs.iter().all(|(k, v)| match k.as_str() {
+                    "horizontal" => h_align.is_some(),
+                    "wrapText" => matches!(v.as_str(), "0" | "1" | "true" | "false"),
+                    _ => false,
+                }),
+                _ => false,
+            };
+            if plain_attrs && plain_children {
+                self.xf_ids.entry(xf).or_insert(i as u32);
+            }
+            self.xfs.push(xf);
+            self.xf_raw.push(x.raw(&self.src).to_vec());
+        }
+    }
+
+    /// Supplies the defaults that id 0 (and fill 1) must refer to when the
+    /// source lacks them. They are written only if the sheet becomes dirty.
+    fn seed_missing(&mut self) {
+        let p = self.prefix.clone();
+        if self.fonts.is_empty() {
+            self.font_base = vec![
+                ("sz".into(), format!(r#"<{p}sz val="11"/>"#).into_bytes()),
+                (
+                    "name".into(),
+                    format!(r#"<{p}name val="Calibri"/>"#).into_bytes(),
+                ),
+            ];
+            self.add_font(false, false, None);
+        }
+        while self.fills.len() < 2 {
+            let pattern = if self.fills.is_empty() {
+                "none"
+            } else {
+                "gray125"
+            };
+            let xml = format!(r#"<{p}fill><{p}patternFill patternType="{pattern}"/></{p}fill>"#);
+            self.append(FILLS, xml);
+            self.fills.push(None);
+        }
+        if self.borders.is_empty() {
+            let xml = format!(
+                "<{p}border><{p}left/><{p}right/><{p}top/><{p}bottom/><{p}diagonal/></{p}border>"
+            );
+            self.append(BORDERS, xml);
+            self.borders.push(None);
+        }
+        if self.xfs.is_empty() {
+            self.add_xf(Xf::default());
+        }
+        self.dirty = false;
+    }
+
+    /// Appends one item to a section and returns its index.
+    fn append(&mut self, section: usize, xml: String) -> u32 {
+        let s = &mut self.sections[section];
+        s.new_xml.extend_from_slice(xml.as_bytes());
+        let id = s.items;
+        s.items = s.items.saturating_add(1);
+        self.dirty = true;
+        id
+    }
+
+    /// Whether `date` formatting applies to cells using cell format `xf`.
+    /// Unknown indices are not dates.
+    pub(crate) fn is_date(&self, xf: u32) -> bool {
+        let Some(x) = self.xfs.get(xf as usize) else {
+            return false;
+        };
+        match self.num_fmts.iter().find(|(id, _)| *id == x.num_fmt) {
+            Some((_, code)) => is_date_format(code),
+            None => is_builtin_date(x.num_fmt),
+        }
+    }
+
+    /// The format code of number format `id`: a custom one, else the built-in.
+    fn format_code(&self, id: u32) -> Option<&str> {
+        match self.num_fmts.iter().find(|(i, _)| *i == id) {
+            Some((_, code)) => Some(code),
+            None => BUILTIN_FORMATS
+                .iter()
+                .find(|(i, _)| *i == id)
+                .map(|(_, c)| *c),
+        }
+    }
+
+    /// The [`Style`] of cell format `xf`, or `None` if there is no such
+    /// format. Features the model lacks are left out; a border counts only
+    /// when all four sides share a thin, medium or thick line.
+    pub(crate) fn get(&self, xf: u32) -> Option<Style> {
+        let x = self.xfs.get(xf as usize)?;
+        let font = self.fonts.get(x.font as usize).copied().unwrap_or_default();
+        Some(Style {
+            bold: font.bold,
+            italic: font.italic,
+            font_color: font.color,
+            fill: self.fills.get(x.fill as usize).copied().flatten(),
+            number_format: match x.num_fmt {
+                0 => None,
+                id => self.format_code(id).map(str::to_owned),
+            },
+            border: self.borders.get(x.border as usize).copied().flatten(),
+            h_align: x.h_align,
+            wrap: x.wrap,
+        })
+    }
+
+    /// Returns the cell format index for `style`, appending a new format
+    /// (and the font, fill, border and number format it needs) when no equal
+    /// one exists. Existing indices never change.
+    pub(crate) fn add(&mut self, style: &Style) -> u32 {
+        let xf = Xf {
+            num_fmt: self.num_fmt_id(style.number_format.as_deref()),
+            font: self.font_id(style),
+            fill: style.fill.map_or(0, |c| self.fill_id(c)),
+            border: style.border.map_or(0, |b| self.border_id(b)),
+            h_align: style.h_align,
+            wrap: style.wrap,
+        };
+        match self.xf_ids.get(&xf) {
+            Some(&id) => id,
+            None => self.add_xf(xf),
+        }
+    }
+
+    fn num_fmt_id(&mut self, code: Option<&str>) -> u32 {
+        let Some(code) = code else { return 0 };
+        let builtin = BUILTIN_FORMATS
+            .iter()
+            .find(|(id, c)| *c == code && self.num_fmts.iter().all(|(i, _)| i != id));
+        if let Some((id, _)) = builtin {
+            return *id;
+        }
+        if let Some((id, _)) = self.num_fmts.iter().find(|(_, c)| c == code) {
+            return *id;
+        }
+        let id = match self.num_fmts.iter().map(|(id, _)| *id).max() {
+            None => 164,
+            Some(max) => match max.checked_add(1) {
+                Some(next) => next.max(164),
+                None => {
+                    let used: HashSet<u32> = self.num_fmts.iter().map(|(id, _)| *id).collect();
+                    (164..u32::MAX).find(|i| !used.contains(i)).unwrap_or(164)
+                }
+            },
+        };
+        let p = &self.prefix;
+        let xml = format!(
+            r#"<{p}numFmt numFmtId="{id}" formatCode="{}"/>"#,
+            escape_attr(code)
+        );
+        self.append(NUM_FMTS, xml);
+        self.num_fmts.push((id, code.to_owned()));
+        id
+    }
+
+    fn font_id(&mut self, s: &Style) -> u32 {
+        match self.font_ids.get(&(s.bold, s.italic, s.font_color)) {
+            Some(&id) => id,
+            None => self.add_font(s.bold, s.italic, s.font_color),
+        }
+    }
+
+    /// A font like font 0 with the given weight, slant and color.
+    fn add_font(&mut self, bold: bool, italic: bool, color: Option<Rgb>) -> u32 {
+        let p = &self.prefix;
+        let color_xml = color.map(|c| format!(r#"<{p}color rgb="{}"/>"#, rgb_attr(c)));
+        let mut xml = format!("<{p}font{}>", self.font_namespaces);
+        if bold {
+            xml.push_str(&format!("<{p}b/>"));
+        }
+        if italic {
+            xml.push_str(&format!("<{p}i/>"));
+        }
+        let base_has_color = self.font_base.iter().any(|(n, _)| n == "color");
+        if let (Some(c), false) = (&color_xml, base_has_color) {
+            xml.push_str(c);
+        }
+        for (name, raw) in &self.font_base {
+            match (name.as_str(), &color_xml) {
+                ("b" | "i", _) => {}
+                ("color", Some(c)) => xml.push_str(c),
+                _ => xml.push_str(&String::from_utf8_lossy(raw)),
+            }
+        }
+        xml.push_str(&format!("</{p}font>"));
+        let id = self.append(FONTS, xml);
+        self.fonts.push(Font {
+            bold,
+            italic,
+            color,
+        });
+        self.font_ids.insert((bold, italic, color), id);
+        id
+    }
+
+    fn fill_id(&mut self, c: Rgb) -> u32 {
+        if let Some(&id) = self.fill_ids.get(&c) {
+            return id;
+        }
+        let p = &self.prefix;
+        let xml = format!(
+            r#"<{p}fill><{p}patternFill patternType="solid"><{p}fgColor rgb="{}"/><{p}bgColor indexed="64"/></{p}patternFill></{p}fill>"#,
+            rgb_attr(c)
+        );
+        let id = self.append(FILLS, xml);
+        self.fills.push(Some(c));
+        self.fill_ids.insert(c, id);
+        id
+    }
+
+    fn border_id(&mut self, b: BorderStyle) -> u32 {
+        if let Some(&id) = self.border_ids.get(&b) {
+            return id;
+        }
+        let p = &self.prefix;
+        let style = match b {
+            BorderStyle::Thin => "thin",
+            BorderStyle::Medium => "medium",
+            BorderStyle::Thick => "thick",
+        };
+        let mut xml = format!("<{p}border>");
+        for side in ["left", "right", "top", "bottom"] {
+            xml.push_str(&format!(
+                r#"<{p}{side} style="{style}"><{p}color indexed="64"/></{p}{side}>"#
+            ));
+        }
+        xml.push_str(&format!("<{p}diagonal/></{p}border>"));
+        let id = self.append(BORDERS, xml);
+        self.borders.push(Some(b));
+        self.border_ids.insert(b, id);
+        id
+    }
+
+    fn add_xf(&mut self, x: Xf) -> u32 {
+        let p = &self.prefix;
+        let mut xml = format!(
+            r#"<{p}xf numFmtId="{}" fontId="{}" fillId="{}" borderId="{}""#,
+            x.num_fmt, x.font, x.fill, x.border
+        );
+        if self.has_cell_style_xfs {
+            xml.push_str(r#" xfId="0""#);
+        }
+        for (id, attr) in [
+            (x.num_fmt, "applyNumberFormat"),
+            (x.font, "applyFont"),
+            (x.fill, "applyFill"),
+            (x.border, "applyBorder"),
+        ] {
+            if id != 0 {
+                xml.push_str(&format!(r#" {attr}="1""#));
+            }
+        }
+        if x.h_align.is_some() || x.wrap {
+            xml.push_str(&format!(r#" applyAlignment="1"><{p}alignment"#));
+            if let Some(h) = x.h_align {
+                let h = match h {
+                    HAlign::Left => "left",
+                    HAlign::Center => "center",
+                    HAlign::Right => "right",
+                };
+                xml.push_str(&format!(r#" horizontal="{h}""#));
+            }
+            if x.wrap {
+                xml.push_str(r#" wrapText="1""#);
+            }
+            xml.push_str(&format!("/></{p}xf>"));
+        } else {
+            xml.push_str("/>");
+        }
+        self.xf_raw.push(xml.clone().into_bytes());
+        let id = self.append(XFS, xml);
+        self.xfs.push(x);
+        self.xf_ids.insert(x, id);
+        id
+    }
+
+    /// A cell format equal to `xf` except for its number format, which
+    /// becomes `code`: the `<xf>` element is copied byte for byte with only
+    /// `numFmtId` rewritten and `applyNumberFormat="1"` set, so fonts, fills,
+    /// borders, alignment, protection and anything else the format carries
+    /// are kept. Asking twice for the same pair returns the same format. An
+    /// `xf` that does not exist gives a plain format with just `code`.
+    pub(crate) fn with_num_fmt(&mut self, xf: u32, code: &str) -> u32 {
+        let fallback = |s: &mut Self| {
+            s.add(&Style {
+                number_format: Some(code.to_owned()),
+                ..Style::default()
+            })
+        };
+        let Some(&base) = self.xfs.get(xf as usize) else {
+            return fallback(self);
+        };
+        let num_fmt = self.num_fmt_id(Some(code));
+        if base.num_fmt == num_fmt {
+            return xf;
+        }
+        if let Some(&id) = self.num_fmt_xfs.get(&(xf, num_fmt)) {
+            return id;
+        }
+        let raw = self.xf_raw.get(xf as usize).cloned().unwrap_or_default();
+        let Some(rewritten) = set_num_fmt_attrs(&raw, num_fmt) else {
+            return fallback(self);
+        };
+        let Ok(text) = String::from_utf8(rewritten) else {
+            return fallback(self);
+        };
+        self.xf_raw.push(text.clone().into_bytes());
+        let id = self.append(XFS, text);
+        self.xfs.push(Xf { num_fmt, ..base });
+        self.num_fmt_xfs.insert((xf, num_fmt), id);
+        id
+    }
+
+    /// Number of cell formats (`cellXfs`), existing and added.
+    pub(crate) fn cell_format_count(&self) -> usize {
+        self.xfs.len()
+    }
+
+    /// Whether `add` appended anything, so the part must be written back.
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// The part: the original bytes with the added items spliced in before
+    /// each section's end tag and the sections' `count` updated. Nothing else
+    /// changes; untouched, it is the original bytes.
+    pub(crate) fn to_xml(&self) -> Vec<u8> {
+        if !self.dirty {
+            return self.src.clone();
+        }
+        let p = &self.prefix;
+        // (start, end, schema order, replacement); an insertion has start == end.
+        let mut edits: Vec<(usize, usize, usize, Vec<u8>)> = Vec::new();
+        let mut missing: Vec<(usize, Vec<u8>)> = Vec::new();
+        for (sec, &(name, _, order)) in self.sections.iter().zip(&SECTIONS) {
+            if sec.new_xml.is_empty() {
+                continue;
+            }
+            let count = sec.items.to_string();
+            match &sec.loc {
+                Some(loc) if !loc.empty => {
+                    edits.push((loc.start, loc.open_end, order, loc.open_tag(Some(&count))));
+                    edits.push((loc.close_start, loc.close_start, order, sec.new_xml.clone()));
+                }
+                Some(loc) => {
+                    let mut b = loc.open_tag(Some(&count));
+                    b.extend_from_slice(&sec.new_xml);
+                    b.extend_from_slice(format!("</{}>", loc.name).as_bytes());
+                    edits.push((loc.start, loc.end, order, b));
+                }
+                None => {
+                    let mut b = format!(r#"<{p}{name} count="{count}">"#).into_bytes();
+                    b.extend_from_slice(&sec.new_xml);
+                    b.extend_from_slice(format!("</{p}{name}>").as_bytes());
+                    missing.push((order, b));
+                }
+            }
+        }
+        if self.root.empty {
+            if !missing.is_empty() {
+                let mut b = self.root.open_tag(None);
+                for (_, m) in missing {
+                    b.extend_from_slice(&m);
+                }
+                b.extend_from_slice(format!("</{}>", self.root.name).as_bytes());
+                edits.push((self.root.start, self.root.end, 0, b));
+            }
+        } else {
+            for (order, b) in missing {
+                let at = self
+                    .root_children
+                    .iter()
+                    .find(|(o, _)| *o > order)
+                    .map_or(self.root.close_start, |(_, start)| *start);
+                edits.push((at, at, order, b));
+            }
+        }
+        edits.sort_by_key(|e| (e.0, e.1, e.2));
+        let extra: usize = edits.iter().map(|e| e.3.len()).sum();
+        let mut out = Vec::with_capacity(self.src.len() + extra);
+        let mut pos = 0;
+        for (start, end, _, bytes) in edits {
+            out.extend_from_slice(self.src.get(pos..start).unwrap_or_default());
+            out.extend_from_slice(&bytes);
+            pos = end;
+        }
+        out.extend_from_slice(self.src.get(pos..).unwrap_or_default());
+        out
+    }
+
+    /// A minimal, valid style sheet for a new workbook.
+    pub(crate) fn new_default() -> Self {
+        Self::parse(DEFAULT_STYLES.as_bytes(), &Limits::default())
+            .expect("the built-in style sheet is well-formed")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::fixture_part;
+
+    fn styled() -> (Vec<u8>, Styles) {
+        let xml = fixture_part("styled.xlsx", "xl/styles.xml");
+        let s = Styles::parse(&xml, &Limits::default()).unwrap();
+        (xml, s)
+    }
+
+    /// The bytes of the first `<name ...>...</name>` (or `<name .../>`) element.
+    fn section<'a>(xml: &'a str, name: &str) -> &'a str {
+        let start = xml
+            .find(&format!("<{name}"))
+            .unwrap_or_else(|| panic!("no <{name}> in {xml}"));
+        let close = format!("</{name}>");
+        let end = match xml[start..].find(&close) {
+            Some(e) => start + e + close.len(),
+            None => start + xml[start..].find("/>").unwrap() + 2,
+        };
+        &xml[start..end]
+    }
+
+    fn bold() -> Style {
+        Style {
+            bold: true,
+            ..Style::default()
+        }
+    }
+
+    #[test]
+    fn date_detection() {
+        let xml = br##"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="5"><numFmt numFmtId="164" formatCode="dd.mm.yyyy"/><numFmt numFmtId="165" formatCode="[h]:mm"/><numFmt numFmtId="166" formatCode="0.00&quot;d&quot;"/><numFmt numFmtId="167" formatCode="#.##0,00"/><numFmt numFmtId="168" formatCode="[Red][&lt;=100]0;[$-409]General"/></numFmts><cellXfs count="7"><xf numFmtId="14"/><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="166"/><xf numFmtId="167"/><xf numFmtId="0"/><xf numFmtId="168"/></cellXfs></styleSheet>"##;
+        let s = Styles::parse(xml, &Limits::default()).unwrap();
+        let got: Vec<bool> = (0..7).map(|i| s.is_date(i)).collect();
+        assert_eq!(got, [true, true, false, false, false, false, false]);
+        assert!(!s.is_date(7));
+        assert!(!s.is_date(u32::MAX));
+    }
+
+    #[test]
+    fn builtin_duration_is_not_a_date() {
+        let xml = br#"<styleSheet><cellXfs><xf numFmtId="46"/><xf numFmtId="14"/><xf numFmtId="22"/><xf numFmtId="45"/><xf numFmtId="47"/><xf numFmtId="27"/><xf numFmtId="58"/><xf numFmtId="4"/></cellXfs></styleSheet>"#;
+        let s = Styles::parse(xml, &Limits::default()).unwrap();
+        let got: Vec<bool> = (0..8).map(|i| s.is_date(i)).collect();
+        assert_eq!(got, [false, true, true, true, true, true, true, false]);
+    }
+
+    #[test]
+    fn non_canonical_borders_and_fills_are_not_reused() {
+        let xml = br#"<styleSheet><fonts><font><sz val="11"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFFF00" tint="-0.25"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="3"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style="thin"><color rgb="FFFF0000"/></left><right style="thin"><color rgb="FFFF0000"/></right><top style="thin"><color rgb="FFFF0000"/></top><bottom style="thin"><color rgb="FFFF0000"/></bottom><diagonal/></border><border diagonalUp="1"><left style="thin"/><right style="thin"/><top style="thin"/><bottom style="thin"/><diagonal style="thin"/></border></borders><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/><xf numFmtId="0" fontId="0" fillId="0" borderId="1"/><xf numFmtId="0" fontId="0" fillId="2" borderId="0"/></cellXfs></styleSheet>"#;
+        let mut s = Styles::parse(xml, &Limits::default()).unwrap();
+        let thin = Style {
+            border: Some(BorderStyle::Thin),
+            ..Style::default()
+        };
+        let id = s.add(&thin);
+        assert!(id >= 3, "red-bordered xf 1 must not be reused: {id}");
+        let yellow = Style {
+            fill: Some(Rgb(0xFF, 0xFF, 0)),
+            ..Style::default()
+        };
+        let yid = s.add(&yellow);
+        assert!(yid >= 3, "tinted fill xf 2 must not be reused: {yid}");
+        let out = String::from_utf8(s.to_xml()).unwrap();
+        assert!(
+            section(&out, "borders").starts_with(r#"<borders count="4">"#),
+            "{out}"
+        );
+        assert!(
+            section(&out, "fills").starts_with(r#"<fills count="4">"#),
+            "{out}"
+        );
+        let again = Styles::parse(out.as_bytes(), &Limits::default()).unwrap();
+        assert_eq!(again.get(id), Some(thin.clone()));
+        assert_eq!(again.get(yid), Some(yellow.clone()));
+        // The new canonical border and fill are reused from then on.
+        let mut again = again;
+        assert_eq!(again.add(&thin), id);
+        assert_eq!(again.add(&yellow), yid);
+        assert!(!again.is_dirty());
+    }
+
+    #[test]
+    fn with_num_fmt_keeps_every_other_byte_of_the_format() {
+        use crate::test_support::{RICH_STYLES, RICH_XF};
+        let mut s = Styles::parse(RICH_STYLES.as_bytes(), &Limits::default()).unwrap();
+        let id = s.with_num_fmt(1, "yyyy-mm-dd");
+        assert_eq!(id, 2);
+        assert!(s.is_date(id));
+        // asked again for the same format: the same new xf
+        assert_eq!(s.with_num_fmt(1, "yyyy-mm-dd"), id);
+        let out = String::from_utf8(s.to_xml()).unwrap();
+        let xfs = section(&out, "cellXfs");
+        assert!(xfs.starts_with(r#"<cellXfs count="3">"#), "{xfs}");
+        let want = RICH_XF.replace(r#"numFmtId="0" fontId="1""#, r#"numFmtId="164" fontId="1""#);
+        let want = want.replace(
+            r#"applyProtection="1">"#,
+            r#"applyProtection="1" applyNumberFormat="1">"#,
+        );
+        assert!(
+            xfs.ends_with(&format!("{RICH_XF}{want}</cellXfs>")),
+            "{xfs}"
+        );
+        // a format that already says applyNumberFormat gets its value replaced
+        let xml = br#"<styleSheet><cellXfs><xf numFmtId="4" applyNumberFormat='0' fontId="0"/><xf/></cellXfs></styleSheet>"#;
+        let mut s = Styles::parse(xml, &Limits::default()).unwrap();
+        assert_eq!(s.with_num_fmt(0, "dd.mm.yyyy"), 2);
+        assert_eq!(s.with_num_fmt(1, "dd.mm.yyyy"), 3);
+        let out = String::from_utf8(s.to_xml()).unwrap();
+        assert!(
+            out.contains(r#"<xf numFmtId="164" applyNumberFormat='1' fontId="0"/><xf numFmtId="164" applyNumberFormat="1"/></cellXfs>"#),
+            "{out}"
+        );
+        // an unknown format falls back to a plain date format
+        let id = s.with_num_fmt(99, "dd.mm.yyyy");
+        assert_eq!(
+            s.get(id).unwrap().number_format.as_deref(),
+            Some("dd.mm.yyyy")
+        );
+    }
+
+    #[test]
+    fn date_format_rules() {
+        for (f, want) in [
+            ("yyyy\\-mm\\-dd", true),
+            ("h:mm AM/PM", true),
+            ("[$-41F]d mmmm yyyy;@", true),
+            ("[mm]:ss", false),
+            ("[ss]", false),
+            ("0.00E+00", false),
+            ("General", false),
+            ("\\d0", false),
+            ("_d0*m", false),
+            ("0;dd", false),
+            ("\"yyyy\"", false),
+            ("@", false),
+        ] {
+            assert_eq!(is_date_format(f), want, "{f}");
+        }
+    }
+
+    #[test]
+    fn date_detection_on_fixtures() {
+        let basic = fixture_part("basic.xlsx", "xl/styles.xml");
+        let s = Styles::parse(&basic, &Limits::default()).unwrap();
+        assert!(s.is_date(1), "C1 uses yyyy\\-mm\\-dd");
+        assert!(!s.is_date(0));
+        let (_, styled) = styled();
+        assert!(!styled.is_date(4), "B2 uses built-in 4");
+    }
+
+    #[test]
+    fn add_style_dedups_and_appends() {
+        let (xml, mut s) = styled();
+        let src = String::from_utf8(xml).unwrap();
+        let old_xfs = section(&src, "cellXfs");
+        let old_inner =
+            &old_xfs[old_xfs.find('>').unwrap() + 1..old_xfs.len() - "</cellXfs>".len()];
+        assert!(!s.is_dirty());
+        let a = s.add(&bold());
+        let b = s.add(&bold());
+        assert_eq!(a, b);
+        assert!(a >= 6, "{a}");
+        assert!(s.is_dirty());
+        let out = String::from_utf8(s.to_xml()).unwrap();
+        let new_xfs = section(&out, "cellXfs");
+        assert!(new_xfs.contains(old_inner), "{new_xfs}");
+        assert!(new_xfs.starts_with(r#"<cellXfs count="7">"#), "{new_xfs}");
+        // Bold reuses the existing bold font 1, so no font is added.
+        assert!(section(&out, "fonts").starts_with(r#"<fonts count="2""#));
+        // Everything outside the touched sections is byte-identical.
+        assert!(out.ends_with(&src[src.find("<cellStyles").unwrap()..]));
+        assert!(out.starts_with(&src[..src.find("<fonts").unwrap()]));
+        let again = Styles::parse(out.as_bytes(), &Limits::default()).unwrap();
+        assert_eq!(again.get(a), Some(bold()));
+    }
+
+    #[test]
+    fn add_reuses_identical_existing_xf() {
+        let (_, mut s) = styled();
+        let bold_thin = Style {
+            bold: true,
+            border: Some(BorderStyle::Thin),
+            ..Style::default()
+        };
+        assert_eq!(s.get(1), Some(bold_thin.clone()));
+        assert_eq!(s.add(&bold_thin), 1);
+        assert_eq!(s.add(&Style::default()), 0);
+        let yellow = Style {
+            fill: Some(Rgb(0xFF, 0xFF, 0)),
+            border: Some(BorderStyle::Thin),
+            ..Style::default()
+        };
+        assert_eq!(s.add(&yellow), 3);
+        let money = Style {
+            number_format: Some("#,##0.00".into()),
+            border: Some(BorderStyle::Thin),
+            ..Style::default()
+        };
+        assert_eq!(s.add(&money), 4);
+        assert!(!s.is_dirty());
+    }
+
+    fn samples() -> Vec<Style> {
+        vec![
+            bold(),
+            Style {
+                italic: true,
+                font_color: Some(Rgb(0x12, 0x34, 0x56)),
+                ..Style::default()
+            },
+            Style {
+                fill: Some(Rgb(1, 2, 3)),
+                border: Some(BorderStyle::Medium),
+                h_align: Some(HAlign::Center),
+                ..Style::default()
+            },
+            Style {
+                number_format: Some("0.00".into()),
+                wrap: true,
+                ..Style::default()
+            },
+            Style {
+                bold: true,
+                italic: true,
+                font_color: Some(Rgb(255, 0, 0)),
+                fill: Some(Rgb(0, 255, 0)),
+                number_format: Some("dd.mm.yyyy".into()),
+                border: Some(BorderStyle::Thick),
+                h_align: Some(HAlign::Right),
+                wrap: true,
+            },
+            Style {
+                number_format: Some("0.000\"kg\"".into()),
+                h_align: Some(HAlign::Left),
+                ..Style::default()
+            },
+        ]
+    }
+
+    #[test]
+    fn get_round_trips_added_styles() {
+        for base in [
+            fixture_part("styled.xlsx", "xl/styles.xml"),
+            Styles::new_default().to_xml(),
+        ] {
+            let mut s = Styles::parse(&base, &Limits::default()).unwrap();
+            let ids: Vec<u32> = samples().iter().map(|st| s.add(st)).collect();
+            for (st, &id) in samples().iter().zip(&ids) {
+                assert_eq!(s.get(id).as_ref(), Some(st));
+            }
+            // And after a write/parse cycle.
+            let again = Styles::parse(&s.to_xml(), &Limits::default()).unwrap();
+            for (st, &id) in samples().iter().zip(&ids) {
+                assert_eq!(again.get(id).as_ref(), Some(st));
+            }
+            assert_eq!(again.get(10_000), None);
+        }
+    }
+
+    #[test]
+    fn custom_number_formats_get_fresh_ids() {
+        let (_, mut s) = styled();
+        let id = s.add(&Style {
+            number_format: Some("0.000".into()),
+            ..Style::default()
+        });
+        let out = String::from_utf8(s.to_xml()).unwrap();
+        let nf = section(&out, "numFmts");
+        assert_eq!(
+            nf,
+            r#"<numFmts count="1"><numFmt numFmtId="164" formatCode="0.000"/></numFmts>"#
+        );
+        // numFmts must be the first child of styleSheet.
+        let root_end = out.find("<styleSheet").unwrap()
+            + out[out.find("<styleSheet").unwrap()..].find('>').unwrap()
+            + 1;
+        assert!(out[root_end..].starts_with("<numFmts"), "{out}");
+        let again = Styles::parse(out.as_bytes(), &Limits::default()).unwrap();
+        assert_eq!(
+            again.get(id).unwrap().number_format.as_deref(),
+            Some("0.000")
+        );
+
+        // basic.xlsx already uses 164.
+        let basic = fixture_part("basic.xlsx", "xl/styles.xml");
+        let mut b = Styles::parse(&basic, &Limits::default()).unwrap();
+        b.add(&Style {
+            number_format: Some("0.000".into()),
+            ..Style::default()
+        });
+        let same = b.add(&Style {
+            number_format: Some("yyyy\\-mm\\-dd".into()),
+            ..Style::default()
+        });
+        assert_eq!(same, 1, "existing custom format and xf are reused");
+        let out = String::from_utf8(b.to_xml()).unwrap();
+        assert!(out.contains(r#"<numFmts count="2"><numFmt numFmtId="164" formatCode="yyyy\-mm\-dd"/><numFmt numFmtId="165" formatCode="0.000"/></numFmts>"#), "{out}");
+    }
+
+    #[test]
+    fn self_closing_and_missing_sections() {
+        let xml = br#"<x:styleSheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:numFmts count="0"/><x:fonts count="1"><x:font><x:sz val="11"/><x:name val="Arial"/></x:font></x:fonts><x:cellXfs count="1"><x:xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></x:cellXfs><x:extLst/></x:styleSheet>"#;
+        let mut s = Styles::parse(xml, &Limits::default()).unwrap();
+        let st = samples().pop().unwrap();
+        let fancy = Style {
+            fill: Some(Rgb(9, 9, 9)),
+            border: Some(BorderStyle::Thin),
+            bold: true,
+            ..st
+        };
+        let id = s.add(&fancy);
+        assert_eq!(id, 1);
+        let out = String::from_utf8(s.to_xml()).unwrap();
+        let again = Styles::parse(out.as_bytes(), &Limits::default()).unwrap();
+        assert_eq!(again.get(id), Some(fancy));
+        assert_eq!(again.get(0), Some(Style::default()));
+        // New fills keep the two reserved fills first; schema order holds.
+        let order: Vec<usize> = [
+            "<x:numFmts",
+            "<x:fonts",
+            "<x:fills",
+            "<x:borders",
+            "<x:cellXfs",
+            "<x:extLst",
+        ]
+        .iter()
+        .map(|n| out.find(n).unwrap_or_else(|| panic!("{n} missing: {out}")))
+        .collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{out}");
+        assert!(section(&out, "x:fills").contains("gray125"), "{out}");
+        assert!(
+            out.contains("<x:font><x:b/><x:sz val=\"11\"/><x:name val=\"Arial\"/></x:font>"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn new_default_is_usable() {
+        let mut s = Styles::new_default();
+        assert!(!s.is_dirty());
+        assert_eq!(s.get(0), Some(Style::default()));
+        assert!(!s.is_date(0));
+        let id = s.add(&bold());
+        assert_eq!(id, 1);
+        let out = s.to_xml();
+        let again = Styles::parse(&out, &Limits::default()).unwrap();
+        assert_eq!(again.get(1), Some(bold()));
+    }
+
+    #[test]
+    fn rejects_wrong_root() {
+        assert!(Styles::parse(b"<sst/>", &Limits::default()).is_err());
+        assert!(Styles::parse(b"", &Limits::default()).is_err());
+    }
+
+    #[test]
+    fn malformed_input_never_panics() {
+        let src = fixture_part("basic.xlsx", "xl/styles.xml");
+        let samples = samples();
+        for cut in 0..src.len() {
+            if let Ok(mut s) = Styles::parse(&src[..cut], &Limits::default()) {
+                for st in &samples {
+                    let id = s.add(st);
+                    let _ = s.get(id);
+                    let _ = s.is_date(id);
+                }
+                let _ = Styles::parse(&s.to_xml(), &Limits::default());
+            }
+        }
+        // Hostile attribute values.
+        let xml = br#"<styleSheet><numFmts><numFmt numFmtId="4294967295" formatCode="[[[&quot;\"/></numFmts><fonts><font><color rgb="zz"/></font></fonts><cellXfs><xf numFmtId="4294967295" fontId="-1" fillId="99999999999" borderId="x"><alignment horizontal="justify"/></xf></cellXfs></styleSheet>"#;
+        let mut s = Styles::parse(xml, &Limits::default()).unwrap();
+        assert!(!s.is_date(0));
+        let _ = s.get(0);
+        for st in &samples {
+            s.add(st);
+        }
+        Styles::parse(&s.to_xml(), &Limits::default()).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs Excel; run with EXCEL_ACCEPT=1 cargo test -- --ignored"]
+    fn excel_accepts_added_styles_and_strings() {
+        use crate::package::Package;
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/styled.xlsx");
+        let mut pkg = Package::from_bytes(std::fs::read(path).unwrap(), Limits::default()).unwrap();
+        let mut styles = Styles::parse(
+            &pkg.part("xl/styles.xml").unwrap().unwrap(),
+            &Limits::default(),
+        )
+        .unwrap();
+        for st in samples() {
+            styles.add(&st);
+        }
+        let sst_xml = pkg
+            .part("xl/sharedStrings.xml")
+            .unwrap()
+            .unwrap()
+            .into_owned();
+        let mut sst = crate::model::SharedStrings::parse(&sst_xml, &Limits::default()).unwrap();
+        sst.intern(" new\r\nline ");
+        pkg.set_part("xl/styles.xml", styles.to_xml(), None)
+            .unwrap();
+        pkg.set_part("xl/sharedStrings.xml", sst.to_xml(), None)
+            .unwrap();
+        crate::test_support::assert_excel_accepts(&pkg.to_bytes().unwrap(), "task7-styles");
+    }
+}

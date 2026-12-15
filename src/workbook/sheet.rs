@@ -1,0 +1,546 @@
+//! [`Worksheet`] (reading) and [`WorksheetMut`] (editing).
+
+use super::{Workbook, sheet_context};
+use crate::model::{CellRef, CellValue, IntoCellRef, SharedStrings, Style, Styles};
+use crate::sheet::{Cell, CellEdit, DATE1904_OFFSET, SheetReader, apply};
+use crate::xml::{Event, XmlReader, local_name};
+use crate::{Error, Result};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+/// Number format given to dates written into a cell that has none.
+const DATE_FORMAT: &str = "yyyy-mm-dd";
+
+/// `at` as a cell reference; errors carry the sheet (and the text given).
+fn cell_ref(sheet: &str, at: impl IntoCellRef) -> Result<CellRef> {
+    at.into_cell_ref()
+        .and_then(|r| CellRef::new(r.row, r.col))
+        .map_err(|e| e.context(sheet_context(sheet)))
+}
+
+/// A read-only view of one worksheet, from [`Workbook::sheet`].
+///
+/// It shows the sheet with the workbook's pending (unsaved) edits applied.
+/// Cells are read by streaming the sheet's XML; nothing is cached, so
+/// [`cell`](Self::cell) scans the sheet each time it is called. For many
+/// cells, iterate [`cells`](Self::cells) once.
+pub struct Worksheet<'a> {
+    name: &'a str,
+    xml: Cow<'a, [u8]>,
+    sst: Cow<'a, SharedStrings>,
+    styles: &'a Styles,
+    wb: &'a Workbook,
+    pending_edits: bool,
+}
+
+impl std::fmt::Debug for Worksheet<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Worksheet")
+            .field("name", &self.name)
+            .field("xml_len", &self.xml.len())
+            .field("pending_edits", &self.pending_edits)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> Worksheet<'a> {
+    pub(super) fn new(wb: &'a Workbook, i: usize) -> Result<Self> {
+        let name = wb.sheets[i].name.as_str();
+        let raw = wb.sheet_xml(i)?;
+        let sst = wb.sst()?;
+        let styles = wb.styles()?;
+        let edits = &wb.edits[i];
+        let (xml, sst) = if edits.is_empty() {
+            (raw, Cow::Borrowed(sst))
+        } else {
+            let mut scratch = sst.clone();
+            let xml = apply(&raw, edits, &mut scratch, &wb.limits)
+                .map_err(|e| e.context(sheet_context(name)))?;
+            (Cow::Owned(xml), Cow::Owned(scratch))
+        };
+        Ok(Worksheet {
+            name,
+            xml,
+            sst,
+            styles,
+            wb,
+            pending_edits: !edits.is_empty(),
+        })
+    }
+
+    /// The sheet's name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.name
+    }
+
+    /// The cell at `at` (such as `"B7"`, a [`CellRef`] or a 0-based
+    /// `(row, column)` pair; see [`IntoCellRef`]). A cell that is not stored in the
+    /// sheet is returned as empty: `CellValue::Empty`, no formula, style 0.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` when `at` is not a cell reference; `Corrupt` when the
+    /// cell's own value cannot be read, or the sheet cannot be read up to the
+    /// cell. A bad value in another cell does not matter.
+    pub fn cell(&self, at: impl IntoCellRef) -> Result<Cell> {
+        let at = cell_ref(self.name, at)?;
+        let mut reader = self.reader();
+        while let Some(cell) = reader.next() {
+            match cell {
+                Ok(cell) if cell.at == at => return Ok(cell),
+                Ok(_) => {}
+                Err(e) if reader.is_fused() || reader.last_at() == Some(at) => {
+                    return Err(e.context(sheet_context(self.name)));
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(Cell {
+            at,
+            value: CellValue::Empty,
+            formula: None,
+            style: 0,
+        })
+    }
+
+    /// Every stored cell, in document order (row by row as Excel writes
+    /// them). Styled cells without a value are included with
+    /// `CellValue::Empty`.
+    ///
+    /// A cell whose value cannot be read (such as an unknown error code or
+    /// a shared string index past the table) yields an error naming the
+    /// cell, and the iteration goes on with the next cell. Malformed XML or
+    /// a bad row or cell position yields one error and ends the iteration.
+    pub fn cells(&self) -> impl Iterator<Item = Result<Cell>> + '_ {
+        self.reader()
+            .map(|c| c.map_err(|e| e.context(sheet_context(self.name))))
+    }
+
+    fn reader(&self) -> SheetReader<'_> {
+        SheetReader::new(&self.xml, &self.sst, self.styles, &self.wb.limits)
+            .date1904(self.wb.date1904)
+    }
+
+    /// The first and last cell of the used area: the sheet's own
+    /// `<dimension>` when present, else the bounding box of the stored cells.
+    /// `None` for a sheet without cells, and for a sheet whose structure
+    /// cannot be read (use [`cells`](Self::cells) to see the error); cells
+    /// with unreadable values still count.
+    #[must_use]
+    pub fn used_range(&self) -> Option<(CellRef, CellRef)> {
+        let mut range: Option<(CellRef, CellRef)> = None;
+        let mut reader = self.reader().without_values();
+        while let Some(cell) = reader.next() {
+            let at = match cell {
+                Ok(c) => c.at,
+                Err(_) if reader.is_fused() => return None,
+                Err(_) => reader.last_at()?,
+            };
+            range = Some(match range {
+                None => (at, at),
+                Some((a, b)) => (
+                    CellRef {
+                        row: a.row.min(at.row),
+                        col: a.col.min(at.col),
+                    },
+                    CellRef {
+                        row: b.row.max(at.row),
+                        col: b.col.max(at.col),
+                    },
+                ),
+            });
+        }
+        range.map(|bounds| self.dimension().unwrap_or(bounds))
+    }
+
+    /// The `ref` of `<dimension>`, a child of the root before `<sheetData>`.
+    fn dimension(&self) -> Option<(CellRef, CellRef)> {
+        let mut r = XmlReader::new(&self.xml, &self.wb.limits);
+        let mut depth = 0usize;
+        while let Some(ev) = r.next().ok()? {
+            let (tag, empty) = match ev {
+                Event::Start(t) => (t, false),
+                Event::Empty(t) => (t, true),
+                Event::End(_) => {
+                    depth = depth.saturating_sub(1);
+                    continue;
+                }
+                _ => continue,
+            };
+            if depth == 1 {
+                match local_name(tag.name) {
+                    b"dimension" => {
+                        let value = tag
+                            .attrs()
+                            .filter_map(|a| a.ok())
+                            .find(|(k, _)| *k == b"ref")?
+                            .1;
+                        let (a, b) = value.split_once(':').unwrap_or((&value, &value));
+                        let (a, b) = (a.parse::<CellRef>().ok()?, b.parse::<CellRef>().ok()?);
+                        return Some((a.min(b), a.max(b)));
+                    }
+                    b"sheetData" => return None,
+                    _ => {}
+                }
+            }
+            if !empty {
+                depth += 1;
+            }
+        }
+        None
+    }
+}
+
+/// An editable view of one worksheet, from [`Workbook::sheet_mut`] or
+/// [`Workbook::add_sheet`].
+///
+/// Edits are checked when made and kept in the workbook until it is saved;
+/// [`Workbook::sheet`] already shows them. A later edit of the same cell
+/// replaces the earlier one, except that a style and a value combine: after
+/// `set` then `set_style` (or the other way round) the cell has both.
+/// Methods return `&mut Self` so edits can be chained. Cells are named by
+/// anything [`IntoCellRef`]: `"B7"`, a [`CellRef`] or a 0-based
+/// `(row, column)` pair.
+#[derive(Debug)]
+pub struct WorksheetMut<'a> {
+    wb: &'a mut Workbook,
+    i: usize,
+}
+
+impl<'a> WorksheetMut<'a> {
+    pub(super) fn new(wb: &'a mut Workbook, i: usize) -> Self {
+        WorksheetMut { wb, i }
+    }
+
+    fn name(&self) -> &str {
+        &self.wb.sheets[self.i].name
+    }
+
+    fn at(&self, at: impl IntoCellRef) -> Result<CellRef> {
+        cell_ref(self.name(), at)
+    }
+
+    fn cell_error(&self, at: CellRef, e: Error) -> Error {
+        e.context(format!("cell {at}"))
+            .context(sheet_context(self.name()))
+    }
+
+    fn edits(&mut self) -> &mut BTreeMap<CellRef, CellEdit> {
+        &mut self.wb.edits[self.i]
+    }
+
+    /// The cell format a pending edit gives the cell, if it sets one.
+    fn pending_style(&self, at: CellRef) -> Option<u32> {
+        match self.wb.edits[self.i].get(&at)? {
+            CellEdit::Set { style, .. } | CellEdit::Formula { style, .. } => *style,
+            CellEdit::Style(xf) => Some(*xf),
+            CellEdit::Clear => None,
+        }
+    }
+
+    /// Checks that the value or formula of the cell at `at` may change:
+    /// not a shared-formula master, not part of an array formula, not in a
+    /// table's header row.
+    fn check_content_edit(&mut self, at: CellRef) -> Result<()> {
+        let i = self.i;
+        let refused = self.wb.facts(i)?.content_edit_refused(at);
+        match refused {
+            Some(why) => Err(self.cell_error(at, Error::unsupported(why))),
+            None => Ok(()),
+        }
+    }
+
+    /// The cell format stored in the sheet (0 for a missing cell).
+    fn stored_style(&mut self, at: CellRef) -> Result<u32> {
+        let i = self.i;
+        let style = self.wb.facts(i)?.style(at);
+        style.map_err(|e| self.cell_error(at, e))
+    }
+
+    /// Writes a value: text, a number, a boolean, an error, a date or
+    /// `CellValue::Empty` (which clears the value). The cell keeps its
+    /// format, except that a `CellValue::DateTime` written into a cell whose
+    /// format is not a date format gets the number format `yyyy-mm-dd`
+    /// added to its format (a copy of the format with only the number format
+    /// changed: font, fill, borders, alignment and protection are kept), so
+    /// Excel shows a date rather than a serial number. Any formula in the
+    /// cell is removed.
+    ///
+    /// A `DateTime` is a 1900-system serial; in a workbook using the 1904
+    /// date system ([`Workbook::is_date1904`]) it is stored as the matching
+    /// 1904 serial (1462 less). A plain `Number` is stored as given, so a
+    /// `Number(x)` written into a date-formatted cell of a 1904 workbook
+    /// reads back as `DateTime(x + 1462)`; write dates as `DateTime`.
+    ///
+    /// Text is limited to 32 767 characters (UTF-16 units, as Excel counts).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a bad reference, a number that is NaN or
+    /// infinite, text longer than 32 767 characters, or a date before
+    /// 1904-01-01 in a 1904 workbook. `Unsupported` (until a later version)
+    /// for the master cell of a shared formula, any cell of an array formula
+    /// and a cell in a table's header row; their format can still be set.
+    /// `Corrupt` when the sheet or style sheet cannot be read. Errors name
+    /// the sheet and cell; a refused edit is not recorded.
+    pub fn set(&mut self, at: impl IntoCellRef, v: impl Into<CellValue>) -> Result<&mut Self> {
+        let at = self.at(at)?;
+        let mut value = v.into();
+        if let CellValue::Number(n) | CellValue::DateTime(n) = value
+            && !n.is_finite()
+        {
+            let e = Error::invalid_input(format!("{n} is not a finite number"));
+            return Err(self.cell_error(at, e));
+        }
+        if let CellValue::Text(t) = &value {
+            let units = t.encode_utf16().count();
+            if units > MAX_TEXT {
+                let e = Error::invalid_input(format!(
+                    "text of {units} characters is longer than Excel's limit of {MAX_TEXT}"
+                ));
+                return Err(self.cell_error(at, e));
+            }
+        }
+        if let CellValue::DateTime(n) = value
+            && self.wb.date1904
+        {
+            if n < DATE1904_OFFSET {
+                let e = Error::invalid_input(format!(
+                    "serial {n} is before 1904-01-01, the first date of this workbook's 1904 date system"
+                ));
+                return Err(self.cell_error(at, e));
+            }
+            value = CellValue::DateTime(n - DATE1904_OFFSET);
+        }
+        self.check_content_edit(at)?;
+        let mut style = self.pending_style(at);
+        if matches!(value, CellValue::DateTime(_)) {
+            let xf = match style {
+                Some(xf) => xf,
+                None => self.stored_style(at)?,
+            };
+            if !self.wb.styles()?.is_date(xf) {
+                style = Some(self.wb.styles_mut()?.with_num_fmt(xf, DATE_FORMAT));
+            }
+        }
+        self.edits().insert(at, CellEdit::Set { value, style });
+        Ok(self)
+    }
+
+    /// Writes a formula such as `"SUM(A1:A3)"`, keeping the cell's format.
+    /// A leading `=` is optional. No value is cached: when the workbook is
+    /// saved, it is marked so Excel recalculates on open.
+    ///
+    /// The formula is stored as given, in the form Excel uses in its files,
+    /// which is the en-US one: English function names (`SUM`, not `TOPLA`),
+    /// `,` between arguments and `.` as the decimal point, whatever the
+    /// language Excel shows. Checks cover XML characters, length (at most
+    /// 8 192 characters), quotes, brackets and parentheses. Other mistakes
+    /// show in Excel as `#NAME?` or a repair prompt.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a bad reference, an empty formula, a character
+    /// outside XML 1.0, more than 8 192 characters, a string literal, quoted sheet name or
+    /// structured reference that is not closed, or parentheses that do not
+    /// balance (outside those);
+    /// `Unsupported` and `Corrupt` as for [`set`](Self::set).
+    pub fn set_formula(&mut self, at: impl IntoCellRef, f: &str) -> Result<&mut Self> {
+        let at = self.at(at)?;
+        if let Err(e) = check_formula(f.strip_prefix('=').unwrap_or(f)) {
+            return Err(self.cell_error(at, e));
+        }
+        self.check_content_edit(at)?;
+        let style = self.pending_style(at);
+        self.edits().insert(
+            at,
+            CellEdit::Formula {
+                text: f.to_owned(),
+                style,
+            },
+        );
+        Ok(self)
+    }
+
+    /// Gives the cell the format `s`, keeping its value and formula.
+    ///
+    /// `s` becomes the cell's whole format. A [`Style`] can express bold,
+    /// italic, an RGB font color, a solid RGB fill, a number format, a
+    /// thin/medium/thick border on all four sides, horizontal alignment and
+    /// wrapping, on the workbook's default font. Anything else the cell's
+    /// current format has (font name and size, theme colors, pattern fills,
+    /// partial or double borders, vertical alignment, indent, protection) is
+    /// not carried over, even when `s` came from [`Workbook::style`]. To copy
+    /// a format exactly, use [`set_style_id`](Self::set_style_id) with
+    /// another cell's [`Cell::style`].
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a bad reference, or a number format longer than
+    /// 255 characters or holding control characters or U+FFFE/U+FFFF; `Corrupt` when the
+    /// style sheet cannot be read.
+    pub fn set_style(&mut self, at: impl IntoCellRef, s: &Style) -> Result<&mut Self> {
+        let at = self.at(at)?;
+        if let Some(code) = &s.number_format
+            && let Err(e) = check_number_format(code)
+        {
+            return Err(self.cell_error(at, e));
+        }
+        let xf = self.wb.styles_mut()?.add(s);
+        self.put_style(at, xf);
+        Ok(self)
+    }
+
+    /// Gives the cell the existing cell format `xf`, such as the
+    /// [`Cell::style`] of another cell, keeping its value and formula. This
+    /// copies a format exactly, including what [`Style`] cannot express.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a bad reference or an `xf` the style sheet does
+    /// not have; `Corrupt` when the style sheet cannot be read.
+    pub fn set_style_id(&mut self, at: impl IntoCellRef, xf: u32) -> Result<&mut Self> {
+        let at = self.at(at)?;
+        let count = self.wb.styles()?.cell_format_count();
+        if usize::try_from(xf).map_or(true, |i| i >= count) {
+            let e = Error::invalid_input(format!(
+                "cell format {xf} does not exist (the workbook has {count})"
+            ));
+            return Err(self.cell_error(at, e));
+        }
+        self.put_style(at, xf);
+        Ok(self)
+    }
+
+    /// Records format `xf` for the cell, combined with a pending edit.
+    fn put_style(&mut self, at: CellRef, xf: u32) {
+        let edit = match self.edits().remove(&at) {
+            Some(CellEdit::Set { value, .. }) => CellEdit::Set {
+                value,
+                style: Some(xf),
+            },
+            Some(CellEdit::Formula { text, .. }) => CellEdit::Formula {
+                text,
+                style: Some(xf),
+            },
+            Some(CellEdit::Clear) => CellEdit::Set {
+                value: CellValue::Empty,
+                style: Some(xf),
+            },
+            Some(CellEdit::Style(_)) | None => CellEdit::Style(xf),
+        };
+        self.edits().insert(at, edit);
+    }
+
+    /// Removes the cell's value and formula, keeping its format (including
+    /// one given by a pending [`set_style`](Self::set_style)).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a bad reference; `Unsupported` and `Corrupt` as
+    /// for [`set`](Self::set).
+    pub fn clear(&mut self, at: impl IntoCellRef) -> Result<&mut Self> {
+        let at = self.at(at)?;
+        self.check_content_edit(at)?;
+        let edit = match self.pending_style(at) {
+            Some(xf) => CellEdit::Set {
+                value: CellValue::Empty,
+                style: Some(xf),
+            },
+            None => CellEdit::Clear,
+        };
+        self.edits().insert(at, edit);
+        Ok(self)
+    }
+}
+
+/// Longest text a cell holds, in UTF-16 units.
+const MAX_TEXT: usize = 32_767;
+/// Longest formula Excel accepts, in characters.
+const MAX_FORMULA: usize = 8_192;
+/// Longest number format code Excel accepts, in characters.
+const MAX_NUMBER_FORMAT: usize = 255;
+
+/// Checks a formula (without its `=`): not empty, not too long, every
+/// literal, quoted name and bracket closed, and parentheses balanced outside `"..."` literals, `'...'` sheet names and
+/// `[...]` structured references (where `'` escapes the next character).
+fn check_formula(f: &str) -> Result<()> {
+    if !f.chars().all(crate::xml::is_xml_char) {
+        return Err(Error::invalid_input(
+            "formula contains an invalid XML character",
+        ));
+    }
+    if f.trim().is_empty() {
+        return Err(Error::invalid_input("empty formula"));
+    }
+    let len = f.chars().count();
+    if len > MAX_FORMULA {
+        return Err(Error::invalid_input(format!(
+            "formula of {len} characters is longer than Excel's limit of {MAX_FORMULA}"
+        )));
+    }
+    let unbalanced = || Error::invalid_input("the formula's parentheses do not balance");
+    let (mut depth, mut brackets) = (0usize, 0usize);
+    let mut chars = f.chars();
+    while let Some(c) = chars.next() {
+        if brackets > 0 {
+            match c {
+                '\'' => {
+                    chars.next();
+                }
+                '[' => brackets += 1,
+                ']' => brackets -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            // A doubled quote inside a literal ends and reopens it, which
+            // leaves the state as it was.
+            '"' | '\'' => {
+                if !chars.by_ref().any(|d| d == c) {
+                    return Err(Error::invalid_input(if c == '"' {
+                        "the formula has a text literal (\"...\") that is not closed"
+                    } else {
+                        "the formula has a quoted sheet name ('...') that is not closed"
+                    }));
+                }
+            }
+            '[' => brackets = 1,
+            '(' => depth += 1,
+            ')' => depth = depth.checked_sub(1).ok_or_else(unbalanced)?,
+            _ => {}
+        }
+    }
+    if brackets > 0 {
+        return Err(Error::invalid_input(
+            "the formula has a structured reference ([...]) that is not closed",
+        ));
+    }
+    if depth != 0 {
+        return Err(unbalanced());
+    }
+    Ok(())
+}
+
+/// Checks a number format code: at most 255 characters, no control
+/// characters.
+fn check_number_format(code: &str) -> Result<()> {
+    let len = code.encode_utf16().count();
+    if len > MAX_NUMBER_FORMAT {
+        return Err(Error::invalid_input(format!(
+            "number format of {len} characters is longer than Excel's limit of {MAX_NUMBER_FORMAT}"
+        )));
+    }
+    if let Some(c) = code
+        .chars()
+        .find(|&c| c.is_control() || !crate::xml::is_xml_char(c))
+    {
+        return Err(Error::invalid_input(format!(
+            "number format contains a control or invalid XML character U+{:04X}",
+            u32::from(c)
+        )));
+    }
+    Ok(())
+}
