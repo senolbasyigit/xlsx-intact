@@ -1,10 +1,13 @@
 //! Tables discovered by matching a column title.
 
 mod check;
+mod row;
 pub mod tr;
 mod upsert;
 
 pub use check::TrIssue;
+pub use row::{CellField, ExcelDate, Row, RowCells, RowColumn};
+pub(crate) use row::{anchor_title, check_titles};
 pub(crate) use upsert::INSERT_BLOCKED;
 pub use upsert::Upsert;
 

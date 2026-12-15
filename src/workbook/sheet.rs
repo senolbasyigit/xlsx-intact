@@ -346,7 +346,7 @@ impl<'a> WorksheetMut<'a> {
 
     /// All fallible checks for set, without recording an edit or adding a
     /// style. Returns the base format if a date format needs to be added.
-    fn check_set(&mut self, at: CellRef, value: &CellValue) -> Result<Option<u32>> {
+    pub(super) fn check_set(&mut self, at: CellRef, value: &CellValue) -> Result<Option<u32>> {
         if let CellValue::Number(n) | CellValue::DateTime(n) = value
             && !n.is_finite()
         {
@@ -625,10 +625,12 @@ impl WorksheetMut<'_> {
         }
         let mut changed = Vec::with_capacity(plan.writes.len());
         for (at, value, style) in plan.writes {
-            self.set(at, value)?;
+            // The format first: a date then gets a date format added to it
+            // where the copied one has none.
             if let Some(xf) = style {
                 self.set_style_id(at, xf)?;
             }
+            self.set(at, value)?;
             changed.push(at);
         }
         Ok(crate::Upsert {

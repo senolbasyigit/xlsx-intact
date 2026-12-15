@@ -60,12 +60,17 @@ pub use model::{
     Underline, VAlign,
 };
 pub use sheet::Cell;
-pub use table::{Table, TrIssue, Upsert, tr};
+pub use table::{CellField, ExcelDate, Row, RowCells, RowColumn, Table, TrIssue, Upsert, tr};
 pub use workbook::{
     Accept, ColumnProperties, Comment, Compare, ConditionalFormat, ConditionalFormatInfo,
     DefinedName, IconSet, Link, Margins, OnInvalid, Operand, Orientation, PageSetup, Paper,
     RowProperties, SheetProtection, Validation, Workbook, Worksheet, WorksheetMut,
 };
+
+/// Implements [`trait@Row`] for a struct with named fields; the attributes are
+/// described there.
+#[cfg(feature = "derive")]
+pub use xlsx_intact_derive::Row;
 
 /// Compiles the README example as a doc-test (`no_run`: it uses files).
 #[cfg(doctest)]

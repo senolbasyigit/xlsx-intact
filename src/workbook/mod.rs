@@ -13,6 +13,7 @@ mod facts;
 mod layout;
 mod links;
 mod names;
+mod rows;
 mod rules;
 mod sheet;
 

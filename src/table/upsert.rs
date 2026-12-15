@@ -24,6 +24,17 @@ pub(crate) struct Plan {
     pub(crate) writes: Vec<(CellRef, CellValue, Option<u32>)>,
 }
 
+/// Whether writing `new` over `old` would change nothing. An empty text, such
+/// as a formula returns, shows the same as no value.
+fn same(old: &CellValue, new: &CellValue) -> bool {
+    let blank = |v: &CellValue| match v {
+        CellValue::Empty => true,
+        CellValue::Text(t) => t.is_empty(),
+        _ => false,
+    };
+    old == new || (blank(old) && blank(new))
+}
+
 impl Table {
     /// A range may start inside a merged title. Gaps between titles do
     /// not belong to the table.
@@ -122,7 +133,7 @@ impl Table {
             let at = CellRef::new(row, col)?;
             let cell = cells.get(&col);
             if !created {
-                if cell.map_or(&CellValue::Empty, |(c, _)| &c.value) == &value {
+                if same(cell.map_or(&CellValue::Empty, |(c, _)| &c.value), &value) {
                     continue;
                 }
                 if matches!(cell, Some((_, true))) {

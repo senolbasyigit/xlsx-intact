@@ -1,6 +1,6 @@
 [package]
 name = "xlsx-intact"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -10,7 +10,16 @@ description = "Read, create and edit Excel .xlsx/.xlsm files without losing what
 keywords = ["excel", "xlsx", "xlsm", "spreadsheet", "office"]
 categories = ["parser-implementations", "encoding"]
 readme = "README.md"
-exclude = ["/.github", "/assets", "/docs", "/spike", "/tools", "/tests", "/.gitattributes"]
+exclude = ["/.github", "/assets", "/docs", "/spike", "/tools", "/tests", "/derive", "/.gitattributes"]
 
 [dependencies]
 miniz_oxide = "0.9.1"
+xlsx-intact-derive = { version = "0.2.0", path = "derive", optional = true }
+
+[features]
+default = ["derive"]
+# `#[derive(Row)]`: table rows as structs.
+derive = ["dep:xlsx-intact-derive"]
+
+[workspace]
+members = ["derive"]

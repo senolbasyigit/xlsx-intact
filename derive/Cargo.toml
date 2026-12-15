@@ -1,0 +1,14 @@
+[package]
+name = "xlsx-intact-derive"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/senolbasyigit/xlsx-intact"
+documentation = "https://docs.rs/xlsx-intact/latest/xlsx_intact/trait.Row.html"
+description = "The derive macro for xlsx_intact::Row: Excel table rows as Rust structs. Use it through the xlsx-intact crate."
+keywords = ["excel", "xlsx", "derive", "macro"]
+readme = "README.md"
+
+[lib]
+proc-macro = true
