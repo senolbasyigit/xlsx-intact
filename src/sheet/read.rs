@@ -65,6 +65,8 @@ pub(crate) struct SheetReader<'a> {
     depth: usize,
     /// 1-based number of the current row (the previous one between rows).
     row: u32,
+    /// Last 1-based row to decode, even if rows are stored out of order.
+    max_row: u32,
     /// 0-based column of the next cell without an `r` attribute.
     next_col: u32,
     /// Added to date-formatted numbers: 1462 in a 1904 workbook, else 0.
@@ -117,12 +119,18 @@ impl<'a> SheetReader<'a> {
             state: State::Head,
             depth: 0,
             row: 0,
+            max_row: MAX_ROW,
             next_col: 0,
             date_offset: 0.0,
             values: true,
             last_at: None,
             last_formula: FormulaKind::None,
         }
+    }
+
+    /// Skip entire rows beyond the search window without decoding their cells.
+    pub(crate) fn limit_rows(&mut self, count: u32) {
+        self.max_row = count;
     }
 
     /// Skips decoding values: cells report `CellValue::Empty`, their style,
@@ -177,7 +185,11 @@ impl<'a> SheetReader<'a> {
                 (State::Rows, Event::Start(tag)) => {
                     if local_name(tag.name) == b"row" {
                         self.begin_row(&tag)?;
-                        self.state = State::Row;
+                        if self.row <= self.max_row {
+                            self.state = State::Row;
+                        } else {
+                            self.skip()?;
+                        }
                     } else {
                         self.skip()?;
                     }

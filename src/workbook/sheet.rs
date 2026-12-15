@@ -203,6 +203,25 @@ impl<'a> Worksheet<'a> {
     }
 }
 
+impl Worksheet<'_> {
+    /// Finds the first cell in row-major order whose title matches `header`.
+    /// Matching ignores case, treats dotted and dotless i alike, trims the
+    /// ends and collapses runs of whitespace. The entire title must match.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` if no match occurs within the first
+    /// [`max_table_header_rows`](crate::Limits::max_table_header_rows) rows,
+    /// `InvalidInput` for duplicate folded titles on the matching row.
+    /// Reading cells or merged ranges can also fail.
+    pub fn find_table(&self, header: &str) -> Result<crate::Table> {
+        let mut cells = self.reader();
+        cells.limit_rows(u32::try_from(self.wb.limits.max_table_header_rows).unwrap_or(u32::MAX));
+        crate::Table::find(cells, self.merged_ranges()?, header)
+            .map_err(|e| e.context(sheet_context(self.name)))
+    }
+}
+
 /// An editable view of one worksheet, from [`Workbook::sheet_mut`] or
 /// [`Workbook::add_sheet`].
 ///

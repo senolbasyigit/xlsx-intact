@@ -2,8 +2,8 @@
 
 /// Bounds that every parser enforces so a hostile file cannot exhaust memory.
 ///
-/// Exceeding one yields [`ErrorKind::LimitExceeded`](crate::ErrorKind::LimitExceeded)
-/// naming the field.
+/// Exceeding a parser bound yields [`ErrorKind::LimitExceeded`](crate::ErrorKind::LimitExceeded)
+/// naming the field. The table header search ends with `NotFound` instead.
 ///
 /// Non-exhaustive: later versions may add bounds. Start from the defaults
 /// and change what you need:
@@ -28,6 +28,9 @@ pub struct Limits {
     pub max_parts: usize,
     /// Largest number of sheet declarations in a workbook (default 10 000).
     pub max_sheets: usize,
+    /// Number of rows from the top searched by [`Worksheet::find_table`](crate::Worksheet::find_table)
+    /// (default 200). Blank rows count.
+    pub max_table_header_rows: usize,
     /// Largest number of relationships per source part (default 100 000).
     pub max_relationships: usize,
     /// Deepest XML element nesting (default 256).
@@ -42,6 +45,7 @@ impl Default for Limits {
             max_part_size: 512 * 1024 * 1024,
             max_parts: 10_000,
             max_sheets: 10_000,
+            max_table_header_rows: 200,
             max_relationships: 100_000,
             max_xml_depth: 256,
             max_total_uncompressed: 4 * 1024 * 1024 * 1024,

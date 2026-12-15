@@ -22,7 +22,7 @@ fn is_unusable(c: char) -> bool {
 /// `i` (a combining dot above, U+0307, right after them is dropped), so
 /// Turkish and default casing both match; every other character takes
 /// Unicode's default lowercase mapping.
-pub(super) fn fold(name: &str) -> String {
+pub(crate) fn fold(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut after_i = false;
     for c in name.chars() {

@@ -45,6 +45,7 @@ mod limits;
 pub(crate) mod model;
 pub(crate) mod package;
 pub(crate) mod sheet;
+mod table;
 #[cfg(test)]
 mod test_support;
 mod workbook;
@@ -58,6 +59,7 @@ pub use model::{
     IntoCellRef, PatternKind, Protection, Rgb, Style, Underline, VAlign,
 };
 pub use sheet::Cell;
+pub use table::Table;
 pub use workbook::{Workbook, Worksheet, WorksheetMut};
 
 /// Compiles the README example as a doc-test (`no_run`: it uses files).

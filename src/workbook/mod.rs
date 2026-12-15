@@ -12,6 +12,7 @@ mod facts;
 mod names;
 mod sheet;
 
+pub(crate) use names::fold as fold_case;
 pub use sheet::{Worksheet, WorksheetMut};
 
 use crate::model::{CellRef, SharedStrings, Style, Styles};
