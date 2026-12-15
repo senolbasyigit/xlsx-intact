@@ -59,7 +59,7 @@ pub use model::{
     IntoCellRef, PatternKind, Protection, Rgb, Style, Underline, VAlign,
 };
 pub use sheet::Cell;
-pub use table::{Table, Upsert};
+pub use table::{Table, Upsert, tr};
 pub use workbook::{Workbook, Worksheet, WorksheetMut};
 
 /// Compiles the README example as a doc-test (`no_run`: it uses files).

@@ -1,7 +1,6 @@
 //! Tables discovered by matching a column title.
 
-#[path = "fold.rs"]
-mod tr;
+pub mod tr;
 mod upsert;
 
 pub(crate) use upsert::INSERT_BLOCKED;

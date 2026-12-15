@@ -678,10 +678,6 @@ fn shown(s: &str) -> String {
 ///
 /// The offset is ignored: Excel stores local wall-clock time and has no
 /// time zones, so `10:00+03:00` is 10:00.
-///
-/// Excel counts a non-existent 1900-02-29 as day 60, so dates from
-/// 1900-03-01 on are one higher than the real day count; the fake day itself
-/// is accepted. Years below 1900 have no serial and yield `None`.
 fn iso_to_serial(s: &str) -> Option<f64> {
     let b = strip_offset(s.as_bytes())?;
     if b.get(2) == Some(&b':') {
@@ -690,7 +686,19 @@ fn iso_to_serial(s: &str) -> Option<f64> {
     if b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') {
         return None;
     }
-    let (y, m, d) = (digits(b, 0, 4)?, digits(b, 5, 2)?, digits(b, 8, 2)?);
+    let day = excel_day(digits(b, 0, 4)?, digits(b, 5, 2)?, digits(b, 8, 2)?)?;
+    let seconds = match b.get(10) {
+        None => 0.0,
+        Some(b'T') => time_seconds(&b[11..])?,
+        Some(_) => return None,
+    };
+    Some(day as f64 + seconds / 86_400.0)
+}
+
+/// Validate a calendar date and return its Excel 1900-system serial day.
+/// Excel counts the fictitious 1900-02-29 as day 60, so dates from
+/// 1900-03-01 on are one higher than the real day count.
+pub(crate) fn excel_day(y: i64, m: i64, d: i64) -> Option<i64> {
     if !(1900..=9999).contains(&y) || !(1..=12).contains(&m) || d < 1 {
         return None;
     }
@@ -711,12 +719,7 @@ fn iso_to_serial(s: &str) -> Option<f64> {
         let days = days_from_civil(y, m, d) - days_from_civil(1899, 12, 30);
         if (y, m) < (1900, 3) { days - 1 } else { days }
     };
-    let seconds = match b.get(10) {
-        None => 0.0,
-        Some(b'T') => time_seconds(&b[11..])?,
-        Some(_) => return None,
-    };
-    Some(day as f64 + seconds / 86_400.0)
+    Some(day)
 }
 
 /// `b` without a trailing `Z` or `±HH:MM` (checked, then ignored).

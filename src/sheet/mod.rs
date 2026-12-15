@@ -7,4 +7,6 @@ mod read;
 pub(crate) use new::empty_sheet_xml;
 pub(crate) use patch::{CellEdit, apply};
 pub use read::Cell;
-pub(crate) use read::{DATE1904_OFFSET, FormulaKind, SheetReader, merged_ranges, parse_range};
+pub(crate) use read::{
+    DATE1904_OFFSET, FormulaKind, SheetReader, excel_day, merged_ranges, parse_range,
+};
