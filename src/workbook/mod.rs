@@ -353,6 +353,10 @@ impl Workbook {
     /// The [`Style`] of cell format `xf` (a [`Cell::style`](crate::Cell::style)),
     /// or `None` when there is no such format or the style sheet cannot be
     /// read. Without a style sheet part every cell has the default style.
+    ///
+    /// Fields hold the stored values, so a cell in the default format reads
+    /// as the workbook's default font (for example `font.name ==
+    /// Some("Calibri")`), not as `Style::default()`.
     #[must_use]
     pub fn style(&self, xf: u32) -> Option<Style> {
         self.styles().ok()?.get(xf)

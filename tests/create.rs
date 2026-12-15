@@ -42,10 +42,12 @@ fn new_workbook_roundtrip() {
     assert_eq!(c1.value, CellValue::Empty);
     let d1 = s.cell("D1").unwrap();
     assert_eq!(d1.value, CellValue::Text("styled".into()));
-    assert_eq!(wb.style(d1.style), Some(bold_yellow()));
+    // Reading gives the real font of a new workbook, Calibri 11.
+    let calibri = |st: Style| Some(st.font_name("Calibri").size(11.0));
+    assert_eq!(wb.style(d1.style), calibri(bold_yellow()));
     assert_eq!(
         wb.style(s.cell("A1").unwrap().style),
-        Some(Style::default())
+        calibri(Style::default())
     );
     let book = part_text(&new_workbook_bytes(), "xl/workbook.xml");
     assert!(book.contains(r#"fullCalcOnLoad="1""#), "{book}");

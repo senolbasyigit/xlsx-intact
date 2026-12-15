@@ -223,7 +223,9 @@ fn later_edits_merge_with_earlier_ones() {
     ] {
         let c = s.cell(at).unwrap();
         assert_eq!(c.value, v, "{at}");
-        assert_eq!(wb.style(c.style), Some(bold.clone()), "{at}");
+        let st = wb.style(c.style).unwrap();
+        assert!(st.font.bold && !st.font.italic, "{at}");
+        assert_eq!(c.style, s.cell("A5").unwrap().style, "{at}");
     }
 }
 
