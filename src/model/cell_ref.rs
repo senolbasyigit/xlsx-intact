@@ -5,9 +5,9 @@ use std::fmt;
 use std::str::FromStr;
 
 /// Number of rows in a worksheet.
-const MAX_ROWS: u32 = 1_048_576;
+pub(crate) const MAX_ROWS: u32 = 1_048_576;
 /// Number of columns in a worksheet.
-const MAX_COLS: u16 = 16_384;
+pub(crate) const MAX_COLS: u16 = 16_384;
 
 /// The position of one cell, 0-based: `A1` is `row 0, col 0`.
 ///

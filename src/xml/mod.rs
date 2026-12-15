@@ -8,6 +8,7 @@
 
 mod escape;
 mod reader;
+pub(crate) mod tree;
 mod writer;
 
 pub(crate) use escape::{

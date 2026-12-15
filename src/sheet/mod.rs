@@ -3,6 +3,7 @@
 mod new;
 mod patch;
 mod read;
+pub(crate) mod shell;
 
 pub(crate) use new::empty_sheet_xml;
 pub(crate) use patch::{CellEdit, apply};

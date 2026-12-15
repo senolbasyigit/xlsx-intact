@@ -2,7 +2,7 @@
 
 use super::{Workbook, sheet_context};
 use crate::model::{CellRef, CellValue, IntoCellRef, SharedStrings, Style, Styles};
-use crate::sheet::{Cell, CellEdit, DATE1904_OFFSET, SheetReader, apply, merged_ranges};
+use crate::sheet::{Cell, CellEdit, DATE1904_OFFSET, SheetReader, merged_ranges};
 use crate::xml::{Event, XmlReader, local_name};
 use crate::{Error, Result};
 use std::borrow::Cow;
@@ -25,11 +25,13 @@ fn cell_ref(sheet: &str, at: impl IntoCellRef) -> Result<CellRef> {
 /// [`cell`](Self::cell) scans the sheet each time it is called. For many
 /// cells, iterate [`cells`](Self::cells) once.
 pub struct Worksheet<'a> {
-    name: &'a str,
-    xml: Cow<'a, [u8]>,
+    /// Index of the sheet in the workbook.
+    pub(super) i: usize,
+    pub(super) name: &'a str,
+    pub(super) xml: Cow<'a, [u8]>,
     sst: Cow<'a, SharedStrings>,
     styles: &'a Styles,
-    wb: &'a Workbook,
+    pub(super) wb: &'a Workbook,
     pending_edits: bool,
 }
 
@@ -46,10 +48,9 @@ impl std::fmt::Debug for Worksheet<'_> {
 impl<'a> Worksheet<'a> {
     pub(super) fn new(wb: &'a Workbook, i: usize) -> Result<Self> {
         let mut sheet = Self::stored(wb, i)?;
-        let edits = &wb.edits[i];
-        if !edits.is_empty() {
-            let xml = apply(&sheet.xml, edits, sheet.sst.to_mut(), &wb.limits)
-                .map_err(|e| e.context(sheet_context(sheet.name)))?;
+        if wb.is_edited(i)
+            && let Some(xml) = wb.patched_xml(i, sheet.sst.to_mut())?
+        {
             sheet.xml = Cow::Owned(xml);
             sheet.pending_edits = true;
         }
@@ -57,8 +58,9 @@ impl<'a> Worksheet<'a> {
     }
 
     /// The stored sheet, before any edits are applied.
-    fn stored(wb: &'a Workbook, i: usize) -> Result<Self> {
+    pub(super) fn stored(wb: &'a Workbook, i: usize) -> Result<Self> {
         Ok(Worksheet {
+            i,
             name: &wb.sheets[i].name,
             xml: wb.sheet_xml(i)?,
             sst: Cow::Borrowed(wb.sst()?),
@@ -245,8 +247,8 @@ impl Worksheet<'_> {
 /// `(row, column)` pair.
 #[derive(Debug)]
 pub struct WorksheetMut<'a> {
-    wb: &'a mut Workbook,
-    i: usize,
+    pub(super) wb: &'a mut Workbook,
+    pub(super) i: usize,
 }
 
 impl<'a> WorksheetMut<'a> {
@@ -254,15 +256,15 @@ impl<'a> WorksheetMut<'a> {
         WorksheetMut { wb, i }
     }
 
-    fn name(&self) -> &str {
+    pub(super) fn name(&self) -> &str {
         &self.wb.sheets[self.i].name
     }
 
-    fn at(&self, at: impl IntoCellRef) -> Result<CellRef> {
+    pub(super) fn at(&self, at: impl IntoCellRef) -> Result<CellRef> {
         cell_ref(self.name(), at)
     }
 
-    fn cell_error(&self, at: CellRef, e: Error) -> Error {
+    pub(super) fn cell_error(&self, at: CellRef, e: Error) -> Error {
         e.context(format!("cell {at}"))
             .context(sheet_context(self.name()))
     }
@@ -441,11 +443,7 @@ impl<'a> WorksheetMut<'a> {
     /// style sheet cannot be read.
     pub fn set_style(&mut self, at: impl IntoCellRef, s: &Style) -> Result<&mut Self> {
         let at = self.at(at)?;
-        if let Some(code) = &s.number_format
-            && let Err(e) = check_number_format(code)
-        {
-            return Err(self.cell_error(at, e));
-        }
+        check_style(s).map_err(|e| self.cell_error(at, e))?;
         let xf = self.wb.styles_mut()?.add(s);
         self.put_style(at, xf);
         Ok(self)
@@ -651,7 +649,7 @@ const MAX_NUMBER_FORMAT: usize = 255;
 /// Checks a formula (without its `=`): not empty, not too long, every
 /// literal, quoted name and bracket closed, and parentheses balanced outside `"..."` literals, `'...'` sheet names and
 /// `[...]` structured references (where `'` escapes the next character).
-fn check_formula(f: &str) -> Result<()> {
+pub(super) fn check_formula(f: &str) -> Result<()> {
     if !f.chars().all(crate::xml::is_xml_char) {
         return Err(Error::invalid_input(
             "formula contains an invalid XML character",
@@ -708,6 +706,13 @@ fn check_formula(f: &str) -> Result<()> {
         return Err(unbalanced());
     }
     Ok(())
+}
+
+/// Checks what of a style Excel could refuse.
+pub(super) fn check_style(s: &Style) -> Result<()> {
+    s.number_format
+        .as_deref()
+        .map_or(Ok(()), check_number_format)
 }
 
 /// Checks a number format code: at most 255 characters, no control

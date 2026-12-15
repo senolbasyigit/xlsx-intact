@@ -26,6 +26,8 @@ pub(super) struct SheetFacts {
     arrays: Vec<(CellRef, CellRef)>,
     /// Header rows of tables (one range per table).
     headers: Vec<(CellRef, CellRef)>,
+    /// The full ranges of tables.
+    pub(super) tables: Vec<(CellRef, CellRef)>,
 }
 
 fn contains(range: &(CellRef, CellRef), at: CellRef) -> bool {
@@ -90,6 +92,9 @@ impl SheetFacts {
             if let Ok(Some(header)) = header_row(&bytes, limits) {
                 facts.headers.push(header);
             }
+            if let Ok((first, last, _)) = table_extent(&bytes, limits) {
+                facts.tables.push((first, last));
+            }
         }
         Ok(facts)
     }
@@ -104,6 +109,22 @@ impl SheetFacts {
             return Err(Error::corrupt("the cell's style index is invalid"));
         }
         Ok(self.styles.get(&at).copied().unwrap_or(0))
+    }
+
+    /// Why the cells of `range` cannot be merged, if they cannot.
+    pub(super) fn merge_refused(&self, range: (CellRef, CellRef)) -> Option<&'static str> {
+        let hits = |ranges: &[(CellRef, CellRef)]| {
+            ranges
+                .iter()
+                .any(|r| crate::model::span::overlap(*r, range))
+        };
+        if hits(&self.tables) {
+            return Some("cells of an Excel table cannot be merged");
+        }
+        if hits(&self.arrays) {
+            return Some("cells of an array formula cannot be merged");
+        }
+        None
     }
 
     /// Why the value or formula of the cell at `at` cannot be changed yet,

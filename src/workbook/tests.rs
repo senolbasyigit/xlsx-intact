@@ -490,7 +490,7 @@ fn one_bad_cell_does_not_hide_the_others() {
 
 /// A new workbook whose Sheet1 holds `rows` and, when `table` is given, a
 /// table part with that root element.
-fn workbook_with(rows: &str, table: Option<&str>) -> Workbook {
+pub(super) fn workbook_with(rows: &str, table: Option<&str>) -> Workbook {
     let mut wb = Workbook::new();
     let sheet = format!(
         r#"<worksheet xmlns="{MAIN_NS}" xmlns:r="{REL_NS}"><sheetData>{rows}</sheetData></worksheet>"#

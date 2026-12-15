@@ -8,15 +8,24 @@
 //! was not edited is copied byte for byte, compressed bytes included.
 
 mod book_xml;
+mod defined;
 mod facts;
+mod layout;
+mod links;
 mod names;
 mod sheet;
 
+pub use defined::DefinedName;
+pub use layout::{
+    ColumnProperties, Margins, Orientation, PageSetup, Paper, RowProperties, SheetProtection,
+};
+pub use links::{Comment, Link};
 pub(crate) use names::fold as fold_case;
 pub use sheet::{Worksheet, WorksheetMut};
 
 use crate::model::{CellRef, SharedStrings, Style, Styles};
 use crate::package::{Package, Relationship};
+use crate::sheet::shell::{PartEdit, Shell};
 use crate::sheet::{CellEdit, apply, empty_sheet_xml};
 use crate::{Error, Limits, Result};
 use book_xml::{BookXml, REL_NS};
@@ -43,6 +52,9 @@ const SST_CT: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml";
 const CALC_CHAIN_CT: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml";
+const COMMENTS_CT: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml";
+const VML_CT: &str = "application/vnd.openxmlformats-officedocument.vmlDrawing";
 const VBA_CT: &str = "application/vnd.ms-office.vbaProject";
 
 /// Whether relationship type `t` is `kind` in the transitional or the strict
@@ -116,6 +128,9 @@ pub struct Workbook {
     date1904: bool,
     /// Pending edits, one map per entry of `sheets`.
     edits: Vec<BTreeMap<CellRef, CellEdit>>,
+    /// Sheet-level edits (columns, merges, comments and so on) per sheet,
+    /// loaded on the first such edit and dropped when the sheet is written.
+    shells: Vec<Option<Shell>>,
     /// What edit checks know of each stored sheet, gathered on first need
     /// and dropped when the sheet is written.
     facts: Vec<Option<SheetFacts>>,
@@ -134,9 +149,9 @@ impl std::fmt::Debug for Workbook {
         let edited: Vec<&str> = self
             .sheets
             .iter()
-            .zip(&self.edits)
-            .filter(|(_, e)| !e.is_empty())
-            .map(|(s, _)| s.name.as_str())
+            .enumerate()
+            .filter(|(i, _)| self.is_edited(*i))
+            .map(|(_, s)| s.name.as_str())
             .collect();
         f.debug_struct("Workbook")
             .field("path", &self.path)
@@ -307,6 +322,7 @@ impl Workbook {
         }
         Ok(Workbook {
             edits: sheets.iter().map(|_| BTreeMap::new()).collect(),
+            shells: sheets.iter().map(|_| None).collect(),
             facts: sheets.iter().map(|_| None).collect(),
             pkg,
             limits,
@@ -529,6 +545,7 @@ impl Workbook {
             kind: SheetKind::Worksheet(part),
         });
         self.edits.push(BTreeMap::new());
+        self.shells.push(None);
         self.facts.push(None);
         Ok(WorksheetMut::new(self, self.sheets.len() - 1))
     }
@@ -555,22 +572,100 @@ impl Workbook {
     /// (ignoring case; a target whose part is missing is still claimed), and
     /// its target relative to the workbook part.
     fn free_part_name(&self, pkg: &Package, stem: &str, ext: &str) -> (String, String) {
+        self.free_name(pkg, &self.book_part, stem, ext)
+    }
+
+    /// As [`free_part_name`](Self::free_part_name), relative to `source`.
+    fn free_name(&self, pkg: &Package, source: &str, stem: &str, ext: &str) -> (String, String) {
         let mut taken: HashSet<String> = pkg.part_names().map(str::to_ascii_lowercase).collect();
-        if let Ok(rels) = pkg.rels(&self.book_part) {
-            taken.extend(rels.items.iter().filter(|r| !r.external).map(|r| {
-                pkg.resolve_target(&self.book_part, &r.target)
-                    .to_ascii_lowercase()
-            }));
+        if let Ok(rels) = pkg.rels(source) {
+            taken.extend(
+                rels.items
+                    .iter()
+                    .filter(|r| !r.external)
+                    .map(|r| pkg.resolve_target(source, &r.target).to_ascii_lowercase()),
+            );
         }
         let mut n = 1usize;
         loop {
             let target = format!("{stem}{n}{ext}");
-            let part = pkg.resolve_target(&self.book_part, &target);
+            let part = pkg.resolve_target(source, &target);
             if !taken.contains(&part.to_ascii_lowercase()) {
                 return (part, target);
             }
             n += 1;
         }
+    }
+
+    /// Whether sheet `i` has edits that are not saved yet.
+    fn is_edited(&self, i: usize) -> bool {
+        !self.edits[i].is_empty() || self.shells[i].as_ref().is_some_and(Shell::is_dirty)
+    }
+
+    /// The stored sheet `i` with its pending edits applied; `None` when
+    /// there are none.
+    fn patched_xml(&self, i: usize, sst: &mut SharedStrings) -> Result<Option<Vec<u8>>> {
+        if !self.is_edited(i) {
+            return Ok(None);
+        }
+        let ctx = |e: Error| e.context(sheet_context(&self.sheets[i].name));
+        let mut xml = self.sheet_xml(i)?;
+        if let Some(shell) = self.shells[i].as_ref().filter(|s| s.is_dirty()) {
+            xml = shell.render(&xml, &self.limits).map_err(ctx)?.into();
+        }
+        if !self.edits[i].is_empty() {
+            xml = apply(&xml, &self.edits[i], sst, &self.limits)
+                .map_err(ctx)?
+                .into();
+        }
+        Ok(Some(xml.into_owned()))
+    }
+
+    /// The sheet-level content of sheet `i` for editing.
+    fn shell(&mut self, i: usize) -> Result<&mut Shell> {
+        if self.shells[i].is_none() {
+            let rels = self.pkg.rels(self.worksheet_part(i)?)?;
+            let shell = Shell::parse(&self.sheet_xml(i)?, rels, &self.limits)
+                .map_err(|e| e.context(sheet_context(&self.sheets[i].name)))?;
+            self.shells[i] = Some(shell);
+        }
+        self.shells[i]
+            .as_mut()
+            .ok_or_else(|| Error::corrupt("sheet not loaded"))
+    }
+
+    /// Writes the parts and relationships of sheet `i` that its shell holds.
+    fn write_sheet_parts(&self, pkg: &mut Package, i: usize) -> Result<()> {
+        let Some(shell) = self.shells[i].as_ref().filter(|s| s.is_dirty()) else {
+            return Ok(());
+        };
+        let sheet = self.worksheet_part(i)?;
+        let mut rels = shell.rels.clone();
+        let kinds = [
+            (&shell.comments, "../comments", ".xml", COMMENTS_CT),
+            (&shell.vml, "../drawings/vmlDrawing", ".vml", VML_CT),
+        ];
+        for (edit, stem, ext, ct) in kinds {
+            let Some(PartEdit { part, rel_id, xml }) = edit else {
+                continue;
+            };
+            if let Some(part) = part {
+                pkg.set_part(part, xml.clone(), None)?;
+                continue;
+            }
+            let (part, target) = self.free_name(pkg, sheet, stem, ext);
+            pkg.set_part(&part, xml.clone(), Some(ct))?;
+            if let Some(rel) = rels.items.iter_mut().find(|r| r.id == *rel_id) {
+                rel.target = target;
+            }
+        }
+        if rels.items.len() > self.limits.max_relationships {
+            return Err(Error::limit("max_relationships"));
+        }
+        if rels != pkg.rels(sheet)? {
+            pkg.set_rels(sheet, &rels)?;
+        }
+        Ok(())
     }
 
     /// The facts of stored sheet `i`, gathered on first use.
@@ -642,7 +737,7 @@ impl Workbook {
             .edits
             .iter()
             .enumerate()
-            .filter_map(|(i, e)| (!e.is_empty()).then_some(i))
+            .filter_map(|(i, _)| self.is_edited(i).then_some(i))
             .collect();
         if dirty.is_empty() && !self.styles.get().is_some_and(Styles::is_dirty) {
             return write(&self.pkg);
@@ -657,10 +752,10 @@ impl Workbook {
                 None => self.read_sst()?,
             };
             for &i in &dirty {
-                let xml = self.sheet_xml(i)?;
-                let out = apply(&xml, &self.edits[i], &mut sst, &self.limits)
-                    .map_err(|e| e.context(sheet_context(&self.sheets[i].name)))?;
-                pkg.set_part(self.worksheet_part(i)?, out, None)?;
+                if let Some(out) = self.patched_xml(i, &mut sst)? {
+                    pkg.set_part(self.worksheet_part(i)?, out, None)?;
+                }
+                self.write_sheet_parts(&mut pkg, i)?;
             }
             if sst.is_dirty() {
                 sst_part = Some(self.write_part(
@@ -698,6 +793,7 @@ impl Workbook {
         }
         for i in dirty {
             self.facts[i] = None;
+            self.shells[i] = None;
             self.edits[i].clear();
         }
         Ok(result)
@@ -772,19 +868,23 @@ impl Workbook {
         Ok(())
     }
 
-    /// Drops every pending cell edit of every sheet: those made since the
+    /// Drops every pending edit of every sheet: those made since the
     /// workbook was opened or since the last [`save`](Self::save),
     /// [`save_as`](Self::save_as) or [`to_bytes`](Self::to_bytes). Use it to
     /// recover after an edit made applying the edits fail.
     ///
     /// A failed save leaves all pending edits available to retry or discard.
     ///
-    /// Not undone: sheets added with [`add_sheet`](Self::add_sheet), and
+    /// Not undone: sheets added with [`add_sheet`](Self::add_sheet),
+    /// defined names (print areas and titles included), and
     /// cell formats and shared strings that edits added to the style sheet
     /// and shared string table (they are kept, unused, and harmless).
     pub fn discard_edits(&mut self) {
         for edits in &mut self.edits {
             edits.clear();
+        }
+        for shell in &mut self.shells {
+            *shell = None;
         }
     }
 

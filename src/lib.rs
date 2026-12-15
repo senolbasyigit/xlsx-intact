@@ -56,11 +56,15 @@ pub use error::{Error, ErrorKind, Result};
 pub use limits::Limits;
 pub use model::{
     Align, Border, BorderStyle, Borders, CellError, CellRef, CellValue, Color, Fill, Font, HAlign,
-    IntoCellRef, PatternKind, Protection, Rgb, Style, Underline, VAlign,
+    IntoCellRange, IntoCellRef, IntoColumns, IntoRows, PatternKind, Protection, Rgb, Style,
+    Underline, VAlign,
 };
 pub use sheet::Cell;
 pub use table::{Table, TrIssue, Upsert, tr};
-pub use workbook::{Workbook, Worksheet, WorksheetMut};
+pub use workbook::{
+    ColumnProperties, Comment, DefinedName, Link, Margins, Orientation, PageSetup, Paper,
+    RowProperties, SheetProtection, Workbook, Worksheet, WorksheetMut,
+};
 
 /// Compiles the README example as a doc-test (`no_run`: it uses files).
 #[cfg(doctest)]

@@ -1072,7 +1072,7 @@ fn xf_model(x: &Node) -> (Align, Protection) {
 }
 
 /// A color element `<{p}{name} .../>`; automatic is `indexed="64"`.
-fn color_xml(p: &str, name: &str, c: Color) -> String {
+pub(crate) fn color_xml(p: &str, name: &str, c: Color) -> String {
     let attrs = match c {
         Color::Auto => r#"indexed="64""#.to_owned(),
         Color::Rgb(rgb) => format!(r#"rgb="{}""#, rgb_attr(rgb)),
