@@ -204,6 +204,17 @@ impl<'a> Worksheet<'a> {
 }
 
 impl Worksheet<'_> {
+    /// A shared-formula dependent has an `<f/>` but no formula text. Table
+    /// scans need its presence both for totals and for overwrite checks.
+    pub(crate) fn table_cells(&self) -> impl Iterator<Item = Result<(Cell, bool)>> + '_ {
+        let mut reader = self.reader();
+        std::iter::from_fn(move || {
+            let cell = reader.next()?;
+            let has_formula = reader.last_formula() != crate::sheet::FormulaKind::None;
+            Some(cell.map(|cell| (cell, has_formula)))
+        })
+    }
+
     /// Finds the first cell in row-major order whose title matches `header`.
     /// Matching ignores case, treats dotted and dotless i alike, trims the
     /// ends and collapses runs of whitespace. The entire title must match.
@@ -317,13 +328,30 @@ impl<'a> WorksheetMut<'a> {
     pub fn set(&mut self, at: impl IntoCellRef, v: impl Into<CellValue>) -> Result<&mut Self> {
         let at = self.at(at)?;
         let mut value = v.into();
+        let date_base = self.check_set(at, &value)?;
+        if let CellValue::DateTime(n) = &mut value
+            && self.wb.date1904
+        {
+            *n -= DATE1904_OFFSET;
+        }
+        let style = match date_base {
+            Some(xf) => Some(self.wb.styles_mut()?.with_num_fmt(xf, DATE_FORMAT)),
+            None => self.pending_style(at),
+        };
+        self.edits().insert(at, CellEdit::Set { value, style });
+        Ok(self)
+    }
+
+    /// All fallible checks for set, without recording an edit or adding a
+    /// style. Returns the base format if a date format needs to be added.
+    fn check_set(&mut self, at: CellRef, value: &CellValue) -> Result<Option<u32>> {
         if let CellValue::Number(n) | CellValue::DateTime(n) = value
             && !n.is_finite()
         {
             let e = Error::invalid_input(format!("{n} is not a finite number"));
             return Err(self.cell_error(at, e));
         }
-        if let CellValue::Text(t) = &value {
+        if let CellValue::Text(t) = value {
             let units = t.encode_utf16().count();
             if units > MAX_TEXT {
                 let e = Error::invalid_input(format!(
@@ -334,28 +362,24 @@ impl<'a> WorksheetMut<'a> {
         }
         if let CellValue::DateTime(n) = value
             && self.wb.date1904
+            && *n < DATE1904_OFFSET
         {
-            if n < DATE1904_OFFSET {
-                let e = Error::invalid_input(format!(
-                    "serial {n} is before 1904-01-01, the first date of this workbook's 1904 date system"
-                ));
-                return Err(self.cell_error(at, e));
-            }
-            value = CellValue::DateTime(n - DATE1904_OFFSET);
+            let e = Error::invalid_input(format!(
+                "serial {n} is before 1904-01-01, the first date of this workbook's 1904 date system"
+            ));
+            return Err(self.cell_error(at, e));
         }
         self.check_content_edit(at)?;
-        let mut style = self.pending_style(at);
         if matches!(value, CellValue::DateTime(_)) {
-            let xf = match style {
+            let xf = match self.pending_style(at) {
                 Some(xf) => xf,
                 None => self.stored_style(at)?,
             };
             if !self.wb.styles()?.is_date(xf) {
-                style = Some(self.wb.styles_mut()?.with_num_fmt(xf, DATE_FORMAT));
+                return Ok(Some(xf));
             }
         }
-        self.edits().insert(at, CellEdit::Set { value, style });
-        Ok(self)
+        Ok(None)
     }
 
     /// Writes a formula such as `"SUM(A1:A3)"`, keeping the cell's format.
@@ -437,6 +461,12 @@ impl<'a> WorksheetMut<'a> {
     /// not have; `Corrupt` when the style sheet cannot be read.
     pub fn set_style_id(&mut self, at: impl IntoCellRef, xf: u32) -> Result<&mut Self> {
         let at = self.at(at)?;
+        self.check_style_id(at, xf)?;
+        self.put_style(at, xf);
+        Ok(self)
+    }
+
+    fn check_style_id(&self, at: CellRef, xf: u32) -> Result<()> {
         let count = self.wb.styles()?.cell_format_count();
         if usize::try_from(xf).map_or(true, |i| i >= count) {
             let e = Error::invalid_input(format!(
@@ -444,8 +474,7 @@ impl<'a> WorksheetMut<'a> {
             ));
             return Err(self.cell_error(at, e));
         }
-        self.put_style(at, xf);
-        Ok(self)
+        Ok(())
     }
 
     /// Records format `xf` for the cell, combined with a pending edit.
@@ -548,6 +577,67 @@ impl WorksheetMut<'_> {
     #[must_use]
     pub fn used_range(&self) -> Option<(CellRef, CellRef)> {
         Worksheet::new(self.wb, self.i).ok()?.used_range()
+    }
+}
+
+impl WorksheetMut<'_> {
+    /// Updates the row matching `key`, or appends one below the last data
+    /// row. Titles and text keys use [`Worksheet::find_table`] matching.
+    /// Other keys are compared by value and type. Pending edits are visible.
+    ///
+    /// Updates write only fields whose values differ, including case.
+    /// Inserts write the key and fields, copying each format from the last
+    /// data row or keeping the target format when there are no data rows.
+    /// All checks run before the first edit.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` for an unknown column, `InvalidInput` for an empty or
+    /// ambiguous key, conflicting fields or a change to the key. `Unsupported`
+    /// for overwriting a formula or inserting into a total, filter or Excel
+    /// table, directly below a filter or Excel table, or when a table part
+    /// cannot be resolved. Read errors and [`set`](Self::set) checks apply.
+    pub fn upsert_by(
+        &mut self,
+        table: &crate::Table,
+        key_col: &str,
+        key: impl Into<CellValue>,
+        fields: &[(&str, CellValue)],
+    ) -> Result<crate::Upsert> {
+        let ws = Worksheet::new(self.wb, self.i)?;
+        let plan = table
+            .upsert_plan(&ws, key_col, key.into(), fields)
+            .map_err(|e| e.context(sheet_context(self.name())))?;
+        if plan.created {
+            super::facts::check_insert(
+                &self.wb.pkg,
+                self.wb.worksheet_part(self.i)?,
+                &ws.xml,
+                &self.wb.limits,
+                table,
+                plan.row,
+            )
+            .map_err(|e| e.context(sheet_context(self.name())))?;
+        }
+        for (at, value, style) in &plan.writes {
+            self.check_set(*at, value)?;
+            if let Some(xf) = style {
+                self.check_style_id(*at, *xf)?;
+            }
+        }
+        let mut changed = Vec::with_capacity(plan.writes.len());
+        for (at, value, style) in plan.writes {
+            self.set(at, value)?;
+            if let Some(xf) = style {
+                self.set_style_id(at, xf)?;
+            }
+            changed.push(at);
+        }
+        Ok(crate::Upsert {
+            row: plan.row,
+            created: plan.created,
+            changed,
+        })
     }
 }
 

@@ -10,7 +10,7 @@ use crate::model::{CellRef, SharedStrings, Styles};
 use crate::package::Package;
 use crate::sheet::{FormulaKind, SheetReader, parse_range};
 use crate::xml::{Event, XmlReader, local_name};
-use crate::{Error, Limits, Result};
+use crate::{Error, Limits, Result, Table};
 use std::collections::{HashMap, HashSet};
 
 /// Facts about one stored worksheet.
@@ -129,6 +129,22 @@ impl SheetFacts {
 /// `headerRowCount` rows (default 1) of its `ref`. `None` when the table has
 /// no header row.
 fn header_row(xml: &[u8], limits: &Limits) -> Result<Option<(CellRef, CellRef)>> {
+    let (first, last, count) = table_extent(xml, limits)?;
+    if count == 0 {
+        return Ok(None);
+    }
+    let bottom = first.row.saturating_add(count - 1).min(last.row);
+    Ok(Some((
+        first,
+        CellRef {
+            row: bottom,
+            col: last.col,
+        },
+    )))
+}
+
+/// The full ListObject range and its header row count.
+fn table_extent(xml: &[u8], limits: &Limits) -> Result<(CellRef, CellRef, u32)> {
     let mut r = XmlReader::new(xml, limits);
     let tag = loop {
         match r.next()? {
@@ -159,17 +175,108 @@ fn header_row(xml: &[u8], limits: &Limits) -> Result<Option<(CellRef, CellRef)>>
         let shown: String = range.chars().take(32).collect();
         Error::corrupt(format!("table ref '{shown}' is not a cell range"))
     })?;
-    if count == 0 {
-        return Ok(None);
+    Ok((first, last, count))
+}
+
+/// An append must not extend a filter or ListObject implicitly. Unlike
+/// ordinary cell edits, it requires every referenced table to be resolved.
+pub(super) fn check_insert(
+    pkg: &Package,
+    part: &str,
+    xml: &[u8],
+    limits: &Limits,
+    table: &Table,
+    row: u32,
+) -> Result<()> {
+    let check = |first: CellRef, last: CellRef| {
+        if (first.row..=last.row + 1).contains(&row) && table.overlaps_columns(first.col, last.col)
+        {
+            return Err(Error::unsupported(crate::table::INSERT_BLOCKED));
+        }
+        Ok(())
+    };
+    let mut parts = HashMap::new();
+    let mut reader = XmlReader::new(xml, limits);
+    let mut depth = 0usize;
+    let mut in_parts = false;
+    while let Some(ev) = reader.next()? {
+        let (tag, empty) = match ev {
+            Event::Start(t) => (t, false),
+            Event::Empty(t) => (t, true),
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+            _ => continue,
+        };
+        let name = local_name(tag.name);
+        if depth == 1 {
+            in_parts = name == b"tableParts";
+        }
+        match (depth, name) {
+            (1, b"autoFilter") => {
+                for attr in tag.attrs() {
+                    let (k, v) = attr?;
+                    if k == b"ref" {
+                        let (a, b) = parse_range(&v)
+                            .ok_or_else(|| Error::unsupported("invalid autoFilter range"))?;
+                        check(a, b)?;
+                    }
+                }
+            }
+            (2, b"tablePart") if in_parts => {
+                let mut id = None;
+                for attr in tag.attrs() {
+                    let (k, v) = attr?;
+                    if k.ends_with(b":id") && !k.starts_with(b"xmlns:") && id.replace(v).is_some() {
+                        return Err(Error::unsupported("ambiguous table part relationship"));
+                    }
+                }
+                let id = id
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| Error::unsupported("missing table part relationship"))?;
+                parts.insert(id, None);
+                if parts.len() > limits.max_relationships {
+                    return Err(Error::unsupported("too many table part relationships"));
+                }
+            }
+            _ => {}
+        }
+        if !empty {
+            depth += 1;
+        }
     }
-    let bottom = first.row.saturating_add(count - 1).min(last.row);
-    Ok(Some((
-        first,
-        CellRef {
-            row: bottom,
-            col: last.col,
-        },
-    )))
+    if parts.is_empty() {
+        return Ok(());
+    }
+    let unresolved = || Error::unsupported("cannot resolve a worksheet table part");
+    for rel in pkg.rels(part).map_err(|_| unresolved())?.items {
+        if let Some(slot) = parts.get_mut(rel.id.as_str())
+            && slot.replace(rel).is_some()
+        {
+            return Err(unresolved());
+        }
+    }
+    let mut seen = HashSet::new();
+    for rel in parts.into_values() {
+        let rel = rel.ok_or_else(unresolved)?;
+        if rel.external || !rel_is(&rel.rel_type, "table") {
+            return Err(unresolved());
+        }
+        let target = pkg
+            .checked_target(part, &rel.target)
+            .map_err(|_| unresolved())?;
+        let name = pkg.stored_name(&target).ok_or_else(unresolved)?;
+        if seen.insert(name) {
+            let bytes = pkg
+                .part(name)
+                .map_err(|_| unresolved())?
+                .ok_or_else(unresolved)?;
+            let (a, b, _) = table_extent(&bytes, limits).map_err(|_| unresolved())?;
+            check(a, b)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

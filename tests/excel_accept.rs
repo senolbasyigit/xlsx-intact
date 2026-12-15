@@ -312,3 +312,57 @@ fn excel_accepts_read_modify_write_styles() {
         accept(&wb.to_bytes().unwrap(), &format!("rmw-{file}"));
     }
 }
+
+#[test]
+#[ignore = "needs desktop Excel; EXCEL_ACCEPT=1"]
+fn excel_accepts_upserts() {
+    let mut wb = Workbook::new();
+    let money = Style::new()
+        .number_format("#,##0.00")
+        .border(BorderStyle::Thin);
+    let head = Style::new().bold();
+    {
+        let mut s = wb.sheet_mut("Sheet1").unwrap();
+        for (i, title) in ["ASM No", "Ad Soyad", "Tutar"].iter().enumerate() {
+            let at = (0, i as u16);
+            s.set(at, *title).unwrap().set_style(at, &head).unwrap();
+        }
+        for (r, (no, name, amount)) in [
+            (101.0, "Ayşe Yılmaz", 1250.0),
+            (102.0, "İsmail Işık", 980.5),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = r as u32 + 1;
+            s.set((r, 0), no).unwrap();
+            s.set((r, 1), name).unwrap();
+            s.set((r, 2), amount)
+                .unwrap()
+                .set_style((r, 2), &money)
+                .unwrap();
+        }
+    }
+    let t = wb.sheet("Sheet1").unwrap().find_table("asm no").unwrap();
+    let mut s = wb.sheet_mut("Sheet1").unwrap();
+    let updated = s
+        .upsert_by(&t, "ASM No", 102.0, &[("Tutar", 1000.0.into())])
+        .unwrap();
+    assert!(!updated.created);
+    let inserted = s
+        .upsert_by(
+            &t,
+            "ASM No",
+            103.0,
+            &[("ad soyad", "Çağla Öztürk".into()), ("TUTAR", 42.0.into())],
+        )
+        .unwrap();
+    assert!(inserted.created);
+    assert_eq!(inserted.row, 3);
+    let bytes = wb.to_bytes().unwrap();
+    let back = Workbook::from_bytes(bytes.clone()).unwrap();
+    let ws = back.sheet("Sheet1").unwrap();
+    assert_eq!(ws.cell("C3").unwrap().value, CellValue::Number(1000.0));
+    assert_eq!(ws.cell("C4").unwrap().style, ws.cell("C3").unwrap().style);
+    accept(&bytes, "upsert.xlsx");
+}

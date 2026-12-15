@@ -1364,3 +1364,347 @@ fn unreadable_theme_resolves_no_theme_color() {
     );
     assert_eq!(wb.resolve_color(Color::Indexed(2)), Some(Rgb(255, 0, 0)));
 }
+
+const HEAD: &str = r#"<row r="1"><c r="A1" t="str"><v>No</v></c>
+    <c r="B1" t="str"><v>Ad</v></c><c r="D1" t="str"><v>İl</v></c></row>"#;
+const DATA: &str = r#"<row r="2"><c r="A2"><v>1</v></c>
+    <c r="B2" t="str"><v>Ayşe Yılmaz</v></c><c r="D2" t="str"><v>Van</v></c></row>"#;
+const PARTS: &str = r#"<tableParts count="1"><tablePart r:id="rId1"/></tableParts>"#;
+
+fn upsert_book(rows: &str, tail: &str, part: Option<&str>) -> Result<Workbook> {
+    let mut wb = workbook_with("", part);
+    let xml = format!(
+        r#"<worksheet xmlns="{MAIN_NS}" xmlns:r="{REL_NS}"><sheetData>{HEAD}{rows}</sheetData>{tail}</worksheet>"#
+    );
+    wb.pkg
+        .set_part("xl/worksheets/sheet1.xml", xml.into_bytes(), None)?;
+    Ok(wb)
+}
+
+fn upsert_error(
+    wb: &mut Workbook,
+    title: &str,
+    key: impl Into<CellValue>,
+    fields: &[(&str, CellValue)],
+) -> Result<Error> {
+    let table = wb.sheet("Sheet1")?.find_table("No")?;
+    let before = wb.to_bytes()?;
+    let err = wb
+        .sheet_mut("Sheet1")?
+        .upsert_by(&table, title, key, fields)
+        .unwrap_err();
+    assert_eq!(wb.to_bytes()?, before);
+    Ok(err)
+}
+
+#[test]
+fn upsert_updates_only_changed() -> Result<()> {
+    let mut wb = upsert_book(DATA, "", None)?;
+    let t = wb.sheet("Sheet1")?.find_table("No")?;
+    let result: crate::Upsert = wb.sheet_mut("Sheet1")?.upsert_by(
+        &t,
+        " NO ",
+        1.0,
+        &[
+            ("ıl", "van".into()),
+            ("No", 1.into()),
+            (" AD ", "Ece".into()),
+        ],
+    )?;
+    assert_eq!((result.row, result.created), (1, false));
+    assert_eq!(result.changed, ["B2".parse::<CellRef>()?, "D2".parse()?]);
+    let ws = wb.sheet("Sheet1")?;
+    assert_eq!(ws.cell("B2")?.value, "Ece".into());
+    assert_eq!(ws.cell("D2")?.value, "van".into());
+    Ok(())
+}
+
+#[test]
+fn upsert_no_change_is_byte_identical() -> Result<()> {
+    let mut wb = upsert_book(DATA, "", None)?;
+    let t = wb.sheet("Sheet1")?.find_table("No")?;
+    let before = wb.to_bytes()?;
+    let result = wb
+        .sheet_mut("Sheet1")?
+        .upsert_by(&t, "No", 1, &[("İl", "Van".into())])?;
+    assert!(!result.created && result.changed.is_empty());
+    assert!(wb.edits[0].is_empty());
+    assert_eq!(wb.to_bytes()?, before);
+    Ok(())
+}
+
+#[test]
+fn upsert_inserts_new_row_with_styles() -> Result<()> {
+    let mut wb = upsert_book(DATA, "", None)?;
+    let t = wb.sheet("Sheet1")?.find_table("No")?;
+    let mut ws = wb.sheet_mut("Sheet1")?;
+    let bold = Style::new().bold();
+    ws.set_style("A2", &bold)?
+        .set_style("D2", &bold)?
+        .set_style("B3", &bold)?;
+    let result = ws.upsert_by(&t, "No", 2, &[("İl", "Bolu".into()), ("Ad", "Ela".into())])?;
+    assert_eq!((result.row, result.created), (2, true));
+    assert_eq!(
+        result.changed,
+        ["A3".parse::<CellRef>()?, "B3".parse()?, "D3".parse()?]
+    );
+    let wb = Workbook::from_bytes(wb.to_bytes()?)?;
+    let ws = wb.sheet("Sheet1")?;
+    assert_ne!(ws.cell("A2")?.style, 0);
+    for col in [0, 1, 3] {
+        assert_eq!(ws.cell((2, col))?.style, ws.cell((1, col))?.style);
+    }
+    assert_eq!(ws.cell("A3")?.value, 2.into());
+    assert_eq!(ws.cell("D3")?.value, "Bolu".into());
+    Ok(())
+}
+
+#[test]
+fn upsert_insert_into_empty_table() -> Result<()> {
+    let mut wb = upsert_book(
+        r#"<row r="2" ht="18"><c r="C2"><v>9</v></c></row>"#,
+        "",
+        None,
+    )?;
+    let t = wb.sheet("Sheet1")?.find_table("No")?;
+    let mut ws = wb.sheet_mut("Sheet1")?;
+    ws.set_style("B2", &Style::new().bold())?;
+    let style = ws.cell("B2")?.style;
+    let result = ws.upsert_by(&t, "No", true, &[("Ad", "Ece".into())])?;
+    assert_eq!((result.row, result.created), (1, true));
+    assert_ne!(style, 0);
+    assert_eq!(ws.cell("B2")?.style, style);
+    assert_eq!(ws.cell("C2")?.value, 9.into());
+    assert!(!ws.upsert_by(&t, "No", true, &[])?.created);
+    Ok(())
+}
+
+#[test]
+fn upsert_duplicate_key_errors_no_write() -> Result<()> {
+    let rows = format!(r#"{DATA}<row r="4"><c r="A4"><v>1</v></c></row>"#);
+    let mut wb = upsert_book(&rows, "", None)?;
+    let err = upsert_error(&mut wb, "No", 1, &[("Ad", "Ece".into())])?;
+    assert!(matches!(err.kind(), ErrorKind::InvalidInput(_)));
+    assert!(err.to_string().contains("2, 4"));
+    Ok(())
+}
+
+#[test]
+fn upsert_formula_target_refused_no_write() -> Result<()> {
+    let rows = r#"<row r="2"><c r="A2"><v>1</v></c><c r="D2"><f>1+1</f><v>2</v></c></row>"#;
+    let mut wb = upsert_book(rows, "", None)?;
+    let err = upsert_error(&mut wb, "No", 1, &[("Ad", "Ece".into()), ("İl", 3.into())])?;
+    assert!(matches!(err.kind(), ErrorKind::Unsupported(_)));
+    let t = wb.sheet("Sheet1")?.find_table("No")?;
+    let before = wb.to_bytes()?;
+    let result = wb
+        .sheet_mut("Sheet1")?
+        .upsert_by(&t, "No", 1, &[("İl", 2.into())])?;
+    assert!(result.changed.is_empty());
+    assert_eq!(wb.to_bytes()?, before);
+    Ok(())
+}
+
+#[test]
+fn upsert_shared_formula_dependent_refused_no_write() -> Result<()> {
+    let rows = r#"<row r="2"><c r="A2"><v>1</v></c>
+        <c r="D2"><f t="shared" ref="D2:D3" si="0">A2*2</f><v>2</v></c></row>
+        <row r="3"><c r="A3"><v>2</v></c>
+        <c r="D3"><f t="shared" si="0"/><v>4</v></c></row>"#;
+    let mut wb = upsert_book(rows, "", None)?;
+    let err = upsert_error(&mut wb, "No", 2, &[("Ad", 5.into()), ("İl", 6.into())])?;
+    assert!(matches!(err.kind(), ErrorKind::Unsupported(_)));
+    Ok(())
+}
+
+#[test]
+fn upsert_preflights_array_ranges_and_style_ids() -> Result<()> {
+    let rows = r#"<row r="2"><c r="A2"><v>1</v></c>
+        <c r="C2"><f t="array" ref="C2:D2">A2:B2</f></c><c r="D2"><v>3</v></c></row>"#;
+    let mut wb = upsert_book(rows, "", None)?;
+    let err = upsert_error(&mut wb, "No", 1, &[("Ad", 5.into()), ("İl", 6.into())])?;
+    assert!(matches!(err.kind(), ErrorKind::Unsupported(_)));
+
+    let rows = r#"<row r="2"><c r="A2"><v>1</v></c><c r="D2" s="99"/></row>"#;
+    let mut wb = upsert_book(rows, "", None)?;
+    let err = upsert_error(&mut wb, "No", 2, &[("İl", 6.into())])?;
+    assert!(matches!(err.kind(), ErrorKind::InvalidInput(_)));
+    Ok(())
+}
+
+#[test]
+fn upsert_key_column_change_errors() -> Result<()> {
+    let mut wb = upsert_book(DATA, "", None)?;
+    let err = upsert_error(
+        &mut wb,
+        "No",
+        1,
+        &[("Ad", "Ece".into()), (" no ", 2.into())],
+    )?;
+    assert!(matches!(err.kind(), ErrorKind::InvalidInput(_)));
+    Ok(())
+}
+
+#[test]
+fn upsert_unknown_field_not_found() -> Result<()> {
+    let mut wb = upsert_book(DATA, "", None)?;
+    for title in ["No", "Missing"] {
+        let err = upsert_error(&mut wb, title, 1, &[("Ad", "Ece".into()), ("?", 2.into())])?;
+        assert!(matches!(err.kind(), ErrorKind::NotFound(_)));
+    }
+    Ok(())
+}
+
+#[test]
+fn upsert_text_key_folded() -> Result<()> {
+    let mut wb = upsert_book(DATA, "", None)?;
+    let t = wb.sheet("Sheet1")?.find_table("No")?;
+    let mut ws = wb.sheet_mut("Sheet1")?;
+    ws.set("B2", "AYŞE YILMAZ")?;
+    let result = ws.upsert_by(&t, "Ad", "ayşe yılmaz", &[("İl", "Bolu".into())])?;
+    assert_eq!(result.changed, ["D2".parse::<CellRef>()?]);
+    assert_eq!(ws.cell("B2")?.value, "AYŞE YILMAZ".into());
+    Ok(())
+}
+
+#[test]
+fn upsert_numeric_key_not_equal_to_text() -> Result<()> {
+    let mut wb = upsert_book(DATA, "", None)?;
+    let t = wb.sheet("Sheet1")?.find_table("No")?;
+    let mut ws = wb.sheet_mut("Sheet1")?;
+    for text in ["001", "1"] {
+        let result = ws.upsert_by(&t, "No", text, &[])?;
+        assert!(result.created);
+        assert_eq!(ws.cell((result.row, 0))?.value, text.into());
+    }
+    Ok(())
+}
+
+#[test]
+fn upsert_number_key_matches_date_serial() -> Result<()> {
+    let mut wb = upsert_book(DATA, "", None)?;
+    let t = wb.sheet("Sheet1")?.find_table("No")?;
+    let mut ws = wb.sheet_mut("Sheet1")?;
+    let result = ws.upsert_by(&t, "No", CellValue::DateTime(1.0), &[("İl", "Muş".into())])?;
+    assert_eq!((result.row, result.created), (1, false));
+    Ok(())
+}
+
+fn assert_insert_blocked(wb: &mut Workbook) -> Result<()> {
+    let err = upsert_error(wb, "No", 2, &[])?;
+    assert!(
+        matches!(err.kind(), ErrorKind::Unsupported(msg) if
+        msg == "inserting here needs row shifting (0.5) or adding rows to an Excel table (0.3)"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn upsert_refuses_total_row_target() -> Result<()> {
+    let rows = format!(r#"{DATA}<row r="3"><c r="B3"><f>SUM(A2:A2)</f></c></row>"#);
+    assert_insert_blocked(&mut upsert_book(&rows, "", None)?)
+}
+
+#[test]
+fn upsert_refuses_below_autofilter() -> Result<()> {
+    for range in ["$D$1:$E$2", "B1:B5"] {
+        let tail = format!(r#"<autoFilter ref="{range}"/>"#);
+        assert_insert_blocked(&mut upsert_book(DATA, &tail, None)?)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn upsert_checks_merged_width_but_skips_gaps_and_distant_ranges() -> Result<()> {
+    let tail = r#"<autoFilter ref="C1:C2"/><mergeCells><mergeCell ref="B1:C1"/></mergeCells>"#;
+    assert_insert_blocked(&mut upsert_book(DATA, tail, None)?)?;
+
+    let tail = format!(r#"<autoFilter ref="C1:C2"/>{PARTS}"#);
+    for range in ["E1:F3", "A1:B1", "B4:D6"] {
+        let part = format!(r#"<table ref="{range}"/>"#);
+        let mut wb = upsert_book(DATA, &tail, Some(&part))?;
+        let t = wb.sheet("Sheet1")?.find_table("No")?;
+        assert!(wb.sheet_mut("Sheet1")?.upsert_by(&t, "No", 2, &[])?.created);
+    }
+    Ok(())
+}
+
+#[test]
+fn upsert_refuses_next_to_table_part() -> Result<()> {
+    for part in [
+        r#"<table ref="D1:E2"/>"#,
+        r#"<table ref="B2:C5" headerRowCount="0"/>"#,
+    ] {
+        assert_insert_blocked(&mut upsert_book(DATA, PARTS, Some(part))?)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn upsert_unresolved_table_part_refused() -> Result<()> {
+    for part in [None, Some(r#"<table ref="bad"/>"#)] {
+        let mut wb = upsert_book(DATA, PARTS, part)?;
+        let err = upsert_error(&mut wb, "No", 2, &[])?;
+        assert!(matches!(err.kind(), ErrorKind::Unsupported(_)));
+    }
+    for tail in [
+        r#"<tableParts><tablePart/></tableParts>"#,
+        r#"<tableParts><tablePart r:id="other"/></tableParts>"#,
+    ] {
+        let mut wb = upsert_book(DATA, tail, Some(r#"<table ref="E1:F2"/>"#))?;
+        let err = upsert_error(&mut wb, "No", 2, &[])?;
+        assert!(matches!(err.kind(), ErrorKind::Unsupported(_)));
+    }
+    Ok(())
+}
+
+#[test]
+fn upsert_total_uses_selected_key_and_allows_a_gap() -> Result<()> {
+    let rows = r#"<row r="2"><c r="B2" t="str"><v>Ece</v></c><c r="D2"><f>1+1</f></c></row>
+        <row r="4"><c r="A4"><v>8</v></c><c r="D4"><f>SUM(D2:D3)</f></c></row>
+        <row r="5"><c r="B5" t="str"><v>Ela</v></c></row>"#;
+    let mut wb = upsert_book(rows, "", None)?;
+    let t = wb.sheet("Sheet1")?.find_table("No")?;
+    let result = wb.sheet_mut("Sheet1")?.upsert_by(&t, "Ad", "Ela", &[])?;
+    assert_eq!((result.row, result.created), (2, true));
+    assert_eq!(result.changed, ["B3".parse::<CellRef>()?]);
+    let err = upsert_error(&mut wb, "Ad", "Ada", &[])?;
+    assert!(matches!(err.kind(), ErrorKind::Unsupported(_)));
+    Ok(())
+}
+
+#[test]
+fn upsert_sees_pending_edits() -> Result<()> {
+    let mut wb = upsert_book(DATA, "", None)?;
+    let t = wb.sheet("Sheet1")?.find_table("No")?;
+    let mut ws = wb.sheet_mut("Sheet1")?;
+    ws.set("A3", 2)?;
+    let first = ws.upsert_by(&t, "No", 3, &[])?;
+    let second = ws.upsert_by(&t, "No", 3, &[("Ad", "Ece".into())])?;
+    assert_eq!((first.row, first.created), (3, true));
+    assert_eq!((second.row, second.created), (3, false));
+    assert_eq!(ws.cell("B4")?.value, "Ece".into());
+    Ok(())
+}
+
+#[test]
+fn upsert_invalid_value_no_write() -> Result<()> {
+    let mut wb = upsert_book(DATA, "", None)?;
+    for key in [1, 2] {
+        for bad in [f64::NAN.into(), "😀".repeat(16384).into()] {
+            let err = upsert_error(
+                &mut wb,
+                "No",
+                key,
+                &[("Ad", CellValue::DateTime(46000.0)), ("İl", bad)],
+            )?;
+            assert!(matches!(err.kind(), ErrorKind::InvalidInput(_)));
+        }
+    }
+    for key in [CellValue::Empty, "  ".into()] {
+        let err = upsert_error(&mut wb, "No", key, &[])?;
+        assert!(matches!(err.kind(), ErrorKind::InvalidInput(_)));
+    }
+    Ok(())
+}

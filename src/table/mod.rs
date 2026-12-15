@@ -2,6 +2,10 @@
 
 #[path = "fold.rs"]
 mod tr;
+mod upsert;
+
+pub(crate) use upsert::INSERT_BLOCKED;
+pub use upsert::Upsert;
 
 use crate::sheet::SheetReader;
 use crate::{CellRef, CellValue, Error, Result, Worksheet};
@@ -24,6 +28,8 @@ pub(crate) struct Scan {
     pub(crate) rows: Vec<u32>,
     /// The excluded total row, if encountered before the table ended.
     pub(crate) total_row: Option<u32>,
+    /// Data rows whose key satisfied the optional upsert lookup.
+    matches: Vec<u32>,
 }
 
 #[derive(Default)]
@@ -31,6 +37,7 @@ struct RowFacts {
     first_col: Option<u16>,
     first_is_total: bool,
     has_key: bool,
+    matches: bool,
     has_formula: bool,
 }
 
@@ -84,13 +91,16 @@ impl Table {
     /// `NotFound` for an unknown title, `InvalidInput` for a row outside
     /// the worksheet. Read errors propagate from [`Worksheet::cell`].
     pub fn get(&self, ws: &Worksheet<'_>, row: u32, title: &str) -> Result<CellValue> {
+        Ok(ws.cell((row, self.column(title)?))?.value)
+    }
+
+    fn column(&self, title: &str) -> Result<u16> {
         let folded = tr::fold(title);
-        let (_, at) = self
-            .columns
+        self.columns
             .iter()
             .find(|(name, _)| *name == folded)
-            .ok_or_else(|| Error::not_found(format!("table column '{title}'")))?;
-        Ok(ws.cell((row, at.col))?.value)
+            .map(|(_, at)| at.col)
+            .ok_or_else(|| Error::not_found(format!("table column '{title}'")))
     }
 
     /// Scans the current sheet with `key_col` as the 0-based header column
@@ -100,12 +110,21 @@ impl Table {
     ///
     /// Propagates read errors from [`Worksheet::cells`].
     pub(crate) fn scan(&self, ws: &Worksheet<'_>, key_col: u16) -> Result<Scan> {
+        self.scan_where(ws, key_col, |_| false)
+            .map_err(|e| e.context(format!("Sheet '{}'", ws.name())))
+    }
+
+    fn scan_where(
+        &self,
+        ws: &Worksheet<'_>,
+        key_col: u16,
+        matches: impl Fn(&CellValue) -> bool,
+    ) -> Result<Scan> {
         // Neither rows nor cells within a row need to be in coordinate order.
         let mut facts = BTreeMap::<u32, RowFacts>::new();
-        for cell in ws.cells() {
-            let cell = cell?;
+        for cell in ws.table_cells() {
+            let (cell, has_formula) = cell?;
             let CellRef { row, col } = cell.at;
-            let has_formula = cell.formula.is_some();
             if row <= self.header_row || (cell.value == CellValue::Empty && !has_formula) {
                 continue;
             }
@@ -114,6 +133,7 @@ impl Table {
             };
             let data = facts.entry(row).or_default();
             data.has_key |= column == key_col;
+            data.matches |= col == key_col && matches(&cell.value);
             data.has_formula |= has_formula;
             if data.first_col.is_none_or(|first| col < first) {
                 data.first_col = Some(col);
@@ -139,6 +159,9 @@ impl Table {
                 break;
             }
             scan.rows.push(row);
+            if data.matches {
+                scan.matches.push(row);
+            }
             previous = row;
         }
         Ok(scan)
