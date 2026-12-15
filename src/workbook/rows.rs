@@ -62,6 +62,9 @@ impl WorksheetMut<'_> {
         rows: impl IntoIterator<Item = &'r T>,
     ) -> Result<RowPlan> {
         check_titles::<T>()?;
+        if T::COLUMNS.is_empty() {
+            return Err(Error::invalid_input("the row type has no columns"));
+        }
         let mut writes = Vec::new();
         let mut last = first;
         let mut put = |row: usize, values: Vec<CellValue>| {
@@ -86,10 +89,12 @@ impl WorksheetMut<'_> {
             let cells = row
                 .to_cells()
                 .map_err(|e| e.context(format!("row {}", i + 1)))?;
+            if cells.len() != T::COLUMNS.len() {
+                return Err(Error::invalid_input(
+                    "Row::to_cells does not return one value for each column",
+                ));
+            }
             put(i + 1, cells)?;
-        }
-        if writes.is_empty() {
-            return Err(Error::invalid_input("the row type has no columns"));
         }
         let range = (first, last);
         let ws = Worksheet::new(self.wb, self.i)?;

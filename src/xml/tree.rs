@@ -28,6 +28,9 @@ pub(crate) struct Elem {
     pub(crate) empty: bool,
 }
 
+/// About what an [`Elem`] with a few attributes takes, in bytes.
+const NODE_COST: usize = 256;
+
 impl Elem {
     fn from_tag(tag: &Tag<'_>, empty: bool) -> Result<Self> {
         let mut attrs = Vec::new();
@@ -52,11 +55,16 @@ impl Elem {
     pub(crate) fn parse(xml: &[u8], limits: &Limits) -> Result<Self> {
         let mut r = XmlReader::new(xml, limits);
         let mut open: Vec<Elem> = Vec::new();
+        // A node takes far more memory than the few bytes that make one.
+        let mut nodes = crate::limits::Budget::new(limits);
         loop {
             let before = r.position();
             let Some(ev) = r.next()? else {
                 return Err(Error::corrupt("no root element"));
             };
+            if matches!(ev, Event::Start(_) | Event::Empty(_)) {
+                nodes.take(NODE_COST)?;
+            }
             let done = match ev {
                 Event::Start(tag) => {
                     open.push(Self::from_tag(&tag, false)?);

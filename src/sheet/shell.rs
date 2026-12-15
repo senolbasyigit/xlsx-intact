@@ -7,7 +7,7 @@
 //! comes back byte for byte, and setting a thousand row heights reads the
 //! cells once.
 
-use crate::model::span::{parse_sqref, range_text};
+use crate::model::span::{Merges, parse_sqref, range_text};
 use crate::model::{CellRef, CellValue};
 use crate::package::Relationships;
 use crate::xml::tree::{Elem, insert_child, is, set_attrs, splice};
@@ -19,6 +19,12 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 pub(crate) const REL_NAMESPACES: [&str; 2] = [
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
     "http://purl.oclc.org/ooxml/officeDocument/relationships",
+];
+
+/// Namespaces of worksheet elements, transitional and strict.
+const MAIN_NAMESPACES: [&str; 2] = [
+    "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+    "http://purl.oclc.org/ooxml/spreadsheetml/main",
 ];
 
 /// Children of `<worksheet>` in schema order (CT_Worksheet, §18.3.1.99).
@@ -73,10 +79,29 @@ fn rank(local: &str) -> Option<usize> {
 /// One top-level piece of the part.
 #[derive(Debug, Clone)]
 struct Chunk {
-    /// Local name of the element; empty for the bytes between elements.
+    /// Local name of the element; empty for the bytes between elements and
+    /// for elements of other namespaces.
     local: String,
+    /// For `AlternateContent`, the elements its branches hold.
+    branches: Vec<String>,
     /// The bytes; for the `<sheetData>` chunk nothing (see [`Shell::data`]).
     raw: Vec<u8>,
+}
+
+impl Chunk {
+    fn new(local: &str, raw: Vec<u8>) -> Self {
+        Chunk {
+            local: local.to_owned(),
+            branches: Vec::new(),
+            raw,
+        }
+    }
+
+    /// Where the element stands in the schema, if that is known.
+    fn rank(&self) -> Option<usize> {
+        let inner = self.branches.iter().filter_map(|b| rank(b)).min();
+        inner.or_else(|| rank(&self.local))
+    }
 }
 
 /// What changes on a `<row>`. The outer `None` leaves the attribute alone.
@@ -118,6 +143,8 @@ pub(crate) struct Shell {
     pub(crate) vml: Option<PartEdit>,
     /// Cells with a value or formula in the stored sheet, once needed.
     pub(crate) filled: Option<BTreeSet<CellRef>>,
+    /// The merged ranges, once needed; dropped when they change.
+    pub(crate) merges: Option<Merges>,
     dirty: bool,
 }
 
@@ -139,9 +166,10 @@ impl Shell {
         // Start of the bytes not yet in a chunk, and the open child.
         let mut pos = 0usize;
         let mut open: Option<(String, usize)> = None;
-        loop {
-            let before = r.position();
-            let Some(ev) = r.next()? else { break };
+        // Prefixes (as `x:`, or empty) bound to the worksheet's namespace.
+        let mut main = Vec::new();
+        let mut branches = Vec::new();
+        while let Some(ev) = r.next()? {
             let done = match ev {
                 Event::Start(t) | Event::Empty(t) => {
                     let empty = matches!(ev, Event::Empty(_));
@@ -151,8 +179,16 @@ impl Shell {
                         }
                         let n = t.name.len() - local_name(t.name).len();
                         prefix = String::from_utf8_lossy(&t.name[..n]).into_owned();
+                        main.push(t.name[..n].to_vec());
                         for a in t.attrs() {
                             let (k, v) = a?;
+                            if MAIN_NAMESPACES.contains(&&*v) {
+                                if k == b"xmlns" {
+                                    main.push(Vec::new());
+                                } else if let Some(p) = k.strip_prefix(b"xmlns:") {
+                                    main.push([p, b":"].concat());
+                                }
+                            }
                             if let Some(p) = k.strip_prefix(b"xmlns:")
                                 && REL_NAMESPACES.contains(&&*v)
                             {
@@ -162,10 +198,32 @@ impl Shell {
                         head = xml[..t.end].to_vec();
                         pos = t.end;
                     } else if depth == 1 {
-                        open = Some((
-                            String::from_utf8_lossy(local_name(t.name)).into_owned(),
-                            t.start,
-                        ));
+                        let local = local_name(t.name);
+                        let p = &t.name[..t.name.len() - local.len()];
+                        let mut ours = main.iter().any(|m| m == p);
+                        // The element may bind its prefix anew.
+                        for a in t.attrs() {
+                            let (k, v) = a?;
+                            let bound = match k.strip_prefix(b"xmlns") {
+                                Some(b"") => p.is_empty(),
+                                Some(k) => k.strip_prefix(b":") == p.strip_suffix(b":"),
+                                None => false,
+                            };
+                            if bound {
+                                ours = MAIN_NAMESPACES.contains(&&*v);
+                            }
+                        }
+                        let name = if ours || local == b"AlternateContent" {
+                            String::from_utf8_lossy(local).into_owned()
+                        } else {
+                            String::new()
+                        };
+                        open = Some((name, t.start));
+                        branches = Vec::new();
+                    } else if depth == 3
+                        && open.as_ref().is_some_and(|(n, _)| n == "AlternateContent")
+                    {
+                        branches.push(String::from_utf8_lossy(local_name(t.name)).into_owned());
                     }
                     if !empty {
                         depth += 1;
@@ -181,7 +239,6 @@ impl Shell {
                     if depth == 0 {
                         tail = Some(xml[pos..].to_vec());
                         pos = xml.len();
-                        let _ = before;
                     }
                     if depth == 1 { open.take() } else { None }
                 }
@@ -189,10 +246,7 @@ impl Shell {
             };
             if let Some((local, start)) = done {
                 if pos < start {
-                    chunks.push(Chunk {
-                        local: String::new(),
-                        raw: xml[pos..start].to_vec(),
-                    });
+                    chunks.push(Chunk::new("", xml[pos..start].to_vec()));
                 }
                 pos = r.position();
                 let is_data = local == "sheetData" && data.is_none();
@@ -206,6 +260,7 @@ impl Shell {
                         xml[start..pos].to_vec()
                     },
                     local,
+                    branches: std::mem::take(&mut branches),
                 });
             }
         }
@@ -222,12 +277,32 @@ impl Shell {
             comments: None,
             vml: None,
             filled: None,
+            merges: None,
             dirty: false,
         })
     }
 
     pub(crate) fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// Refuses to edit element `local` when it is inside
+    /// `<mc:AlternateContent>`: every branch would have to change.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported`.
+    pub(crate) fn guard(&self, local: &str) -> Result<()> {
+        if self
+            .chunks
+            .iter()
+            .any(|c| c.branches.iter().any(|b| b == local))
+        {
+            return Err(Error::unsupported(format!(
+                "the sheet has <{local}> in alternate versions (mc:AlternateContent)"
+            )));
+        }
+        Ok(())
     }
 
     /// Records a change made through a public field.
@@ -257,6 +332,9 @@ impl Shell {
     /// Replaces the first element called `local`, adds it at its schema
     /// position, or removes it (`None`).
     pub(crate) fn put(&mut self, local: &str, raw: Option<Vec<u8>>) {
+        if local == "mergeCells" {
+            self.merges = None;
+        }
         let at = self.chunks.iter().position(|c| c.local == local);
         match (at, raw) {
             (Some(i), Some(raw)) => self.chunks[i].raw = raw,
@@ -276,15 +354,9 @@ impl Shell {
         let at = self
             .chunks
             .iter()
-            .position(|c| rank(&c.local).is_some_and(|r| r > mine))
+            .position(|c| c.rank().is_some_and(|r| r > mine))
             .unwrap_or(self.chunks.len());
-        self.chunks.insert(
-            at,
-            Chunk {
-                local: local.to_owned(),
-                raw,
-            },
-        );
+        self.chunks.insert(at, Chunk::new(local, raw));
         self.dirty = true;
     }
 
@@ -302,6 +374,7 @@ impl Shell {
         sets: &[(&str, Option<String>)],
         limits: &Limits,
     ) -> Result<()> {
+        self.guard(local)?;
         let raw = match self.raw(local) {
             Some(raw) => set_attrs(raw, 0, sets, limits)?,
             None if sets.iter().all(|(_, v)| v.is_none()) => return Ok(()),
@@ -330,6 +403,7 @@ impl Shell {
         order: &[&str],
         limits: &Limits,
     ) -> Result<()> {
+        self.guard(parent)?;
         let mut raw = match (self.raw(parent), xml) {
             (Some(r), _) => r.to_vec(),
             (None, Some(_)) => format!("<{}{parent}/>", self.prefix).into_bytes(),
@@ -373,10 +447,35 @@ impl Shell {
     pub(crate) fn names_rel(&self, id: &str) -> bool {
         let quoted = [format!("\"{id}\""), format!("'{id}'")];
         self.chunks.iter().any(|c| {
-            quoted
+            let plain = quoted
                 .iter()
-                .any(|q| c.raw.windows(q.len()).any(|w| w == q.as_bytes()))
+                .any(|q| c.raw.windows(q.len()).any(|w| w == q.as_bytes()));
+            // The id may be written with character references.
+            plain || (c.raw.contains(&b'&') && has_attr_value(&c.raw, id).unwrap_or(true))
         })
+    }
+
+    /// Two ids that no relationship has. One the sheet names without having
+    /// the relationship is taken too: reusing it would give that element our
+    /// target.
+    ///
+    /// # Errors
+    ///
+    /// `Corrupt` when an attribute cannot be read: it may name any id.
+    pub(crate) fn fresh_rel_ids(&self) -> Result<[String; 2]> {
+        let mut taken: HashSet<String> = self.rels.items.iter().map(|r| r.id.clone()).collect();
+        for c in self.chunks.iter().filter(|c| c.raw.contains(&b'<')) {
+            each_attr(&c.raw, |v| {
+                if v.starts_with("rId") {
+                    taken.insert(v.to_owned());
+                }
+            })?;
+        }
+        let mut free = (self.rels.items.len() + 1..)
+            .map(|n| format!("rId{n}"))
+            .filter(|id| !taken.contains(id));
+        let mut next = || free.next().unwrap_or_default();
+        Ok([next(), next()])
     }
 
     /// Drops relationship `id` unless an element still names it.
@@ -413,6 +512,27 @@ impl Shell {
         out.extend_from_slice(&self.tail);
         Ok(out)
     }
+}
+
+/// Whether an attribute in the fragment `xml` has the value `value`.
+fn has_attr_value(xml: &[u8], value: &str) -> Result<bool> {
+    let mut found = false;
+    each_attr(xml, |v| found |= v == value)?;
+    Ok(found)
+}
+
+/// Calls `f` with every attribute value in the fragment `xml`.
+fn each_attr(xml: &[u8], mut f: impl FnMut(&str)) -> Result<()> {
+    let limits = Limits::default();
+    let mut r = XmlReader::new(xml, &limits);
+    while let Some(ev) = r.next()? {
+        if let Event::Start(t) | Event::Empty(t) = ev {
+            for a in t.attrs() {
+                f(&a?.1);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Copies `<sheetData>` to `out` with row attributes changed. Rows that do

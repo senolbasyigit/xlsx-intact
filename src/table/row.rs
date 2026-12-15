@@ -1,6 +1,7 @@
 //! Table rows as Rust structs: the [`Row`] and [`CellField`] traits.
 
 use super::{Table, tr};
+use crate::limits::Budget;
 use crate::{CellRef, CellValue, Error, Result, Worksheet};
 use std::collections::{HashMap, HashSet};
 
@@ -387,17 +388,23 @@ impl Table {
                 .filter_map(|(i, col)| Some(((*col)?, i)))
                 .collect();
             let blank = vec![CellValue::Empty; T::COLUMNS.len()];
-            let mut rows = HashMap::<u32, Vec<CellValue>>::new();
-            let scan = self.scan_cells(
-                ws,
-                self.columns[0].1.col,
-                |_| false,
-                |cell, _, value| {
-                    if let Some(&i) = fields.get(&cell.col) {
-                        rows.entry(cell.row).or_insert_with(|| blank.clone())[i] = value.clone();
+            // Where the table ends is known only after all of the sheet is
+            // read, so its values are copied in a second pass.
+            let scan = self.scan_cells(ws, self.columns[0].1.col, |_| false, |_, _, _| {})?;
+            let mut budget = Budget::new(ws.limits());
+            let mut rows: HashMap<u32, Vec<CellValue>> = HashMap::new();
+            for cell in ws.table_cells() {
+                let (cell, _) = cell?;
+                let Some(&i) = fields.get(&cell.at.col) else {
+                    continue;
+                };
+                if scan.rows.binary_search(&cell.at.row).is_ok() {
+                    if let CellValue::Text(t) = &cell.value {
+                        budget.take(t.len())?;
                     }
-                },
-            )?;
+                    rows.entry(cell.at.row).or_insert_with(|| blank.clone())[i] = cell.value;
+                }
+            }
             scan.rows
                 .into_iter()
                 .map(|row| {

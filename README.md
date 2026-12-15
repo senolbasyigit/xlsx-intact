@@ -171,6 +171,8 @@ fn main() -> xlsx_intact::Result<()> {
 - A cell you write **keeps its format** (font, fill, borders, number
   format). Writing a date into a cell that has no date format adds one,
   without touching the rest of the format.
+- A value for a cell that a merged range hides is refused, because nobody
+  would see it; write to the range's first cell.
 - Formulas are written the way Excel stores them: en-US function names and
   `,` between arguments (`SUM(A1:A3)`), whatever language your Excel shows.
 - After any edit the stale calculation chain is dropped and Excel is asked
@@ -483,7 +485,7 @@ under `.xlsm`), because Excel would refuse to open it.
   (`Limits`) stop zip bombs and absurd sheet or relationship counts, and
   XML entity declarations are refused, so entity-expansion attacks cannot
   happen.
-- **Tested against the real thing.** Besides 380+ unit, integration and
+- **Tested against the real thing.** Besides 400+ unit, integration and
   doc tests, the acceptance suite opens the files this crate writes in
   desktop Excel and fails on any repair prompt or dialog. During
   development it was also run against thousands of randomly corrupted

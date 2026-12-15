@@ -2,6 +2,7 @@
 //! view settings, page setup and sheet protection.
 
 use super::{Worksheet, WorksheetMut, sheet_context};
+use crate::model::span::{self, Merges};
 use crate::model::span::{covers, overlap, range_text};
 use crate::model::{
     CellRef, Color, IntoCellRange, IntoCellRef, IntoColumns, IntoRows, MAX_COLS, Style, color_xml,
@@ -386,6 +387,8 @@ fn edit_cols(
         change(&mut c);
         c
     };
+    shell.guard("cols")?;
+    check_cols(shell, limits)?;
     let mut out: Vec<Col> = Vec::new();
     // The first column of the span not settled yet; past `last` when done.
     let mut next = first;
@@ -417,8 +420,8 @@ fn edit_cols(
         out.push(fresh(next, last));
     }
     out.sort_by_key(|c| c.first);
-    let p = shell.prefix.clone();
-    let mut xml = format!("<{p}cols>");
+    let p = &shell.prefix;
+    let mut xml = String::new();
     for c in &out {
         xml.push_str(&format!(
             r#"<{p}col min="{}" max="{}""#,
@@ -430,9 +433,48 @@ fn edit_cols(
         }
         xml.push_str("/>");
     }
-    xml.push_str(&format!("</{p}cols>"));
-    shell.put("cols", Some(xml.into_bytes()));
+    let raw = shell
+        .raw("cols")
+        .map_or_else(|| format!("<{p}cols/>").into_bytes(), <[u8]>::to_vec);
+    let e = Elem::parse(&raw, limits)?;
+    let raw = if e.empty {
+        insert_child(&raw, &e, xml.as_bytes(), |_| false)
+    } else {
+        splice(&raw, e.open_end, e.close_start, xml.as_bytes())
+    };
+    shell.put("cols", Some(raw));
     Ok(())
+}
+
+/// Refuses column settings with content that rewriting them would lose.
+fn check_cols(shell: &Shell, limits: &Limits) -> Result<()> {
+    let lost = || Error::unsupported("the sheet's column settings have unusual content");
+    if shell.raws("cols").count() > 1 {
+        return Err(lost());
+    }
+    let Some(raw) = shell.raw("cols") else {
+        return Ok(());
+    };
+    let e = Elem::parse(raw, limits)?;
+    let blank = |from: usize, to: usize| {
+        let between = raw.get(from..to).unwrap_or_default();
+        between.iter().all(u8::is_ascii_whitespace)
+    };
+    let mut at = e.open_end;
+    for c in &e.children {
+        if c.name != format!("{}col", e.prefix()) || !blank(at, c.start) {
+            return Err(lost());
+        }
+        if !blank(c.open_end, c.close_start) {
+            return Err(lost());
+        }
+        at = c.end;
+    }
+    if blank(at, e.close_start) {
+        Ok(())
+    } else {
+        Err(lost())
+    }
 }
 
 impl Worksheet<'_> {
@@ -619,7 +661,7 @@ impl WorksheetMut<'_> {
     }
 
     pub(super) fn range(&self, range: impl IntoCellRange) -> Result<Range> {
-        range.into_cell_range().map_err(|e| self.context(e))
+        span::cell_range(range).map_err(|e| self.context(e))
     }
 
     /// Runs an edit of the sheet-level content. The edit must change the
@@ -660,6 +702,23 @@ impl WorksheetMut<'_> {
             append_to_list(shell, "mergeCells", "mergeCell", &item, limits)
         })?;
         Ok(self)
+    }
+
+    /// The merged range that hides the cell at `at`, pending merges
+    /// included.
+    pub(super) fn hiding_merge(&mut self, at: CellRef) -> Result<Option<Range>> {
+        let i = self.i;
+        if self.wb.shells[i].is_none() {
+            return Ok(self.wb.facts(i)?.merges.hiding(at));
+        }
+        let limits = self.wb.limits.clone();
+        let shell = self.wb.shell(i)?;
+        // A list that cannot be read does not block edits of cells.
+        let list = match shell.merges.take() {
+            Some(m) => m,
+            None => Merges::new(merges(shell, &limits).unwrap_or_default()),
+        };
+        Ok(shell.merges.insert(list).hiding(at))
     }
 
     fn merge_problem(&mut self, range: Range) -> Result<Option<Error>> {
@@ -796,7 +855,7 @@ impl WorksheetMut<'_> {
         columns: impl IntoColumns,
         style: &Style,
     ) -> Result<&mut Self> {
-        let span = columns.into_columns().map_err(|e| self.context(e))?;
+        let span = span::columns(columns).map_err(|e| self.context(e))?;
         super::sheet::check_style(style).map_err(|e| self.context(e))?;
         let xf = self.wb.styles_mut()?.add(style);
         self.edit_columns(span, |c| c.set("style", Some(xf.to_string())))
@@ -807,7 +866,7 @@ impl WorksheetMut<'_> {
         columns: impl IntoColumns,
         change: impl Fn(&mut Col),
     ) -> Result<&mut Self> {
-        let span = columns.into_columns().map_err(|e| self.context(e))?;
+        let span = span::columns(columns).map_err(|e| self.context(e))?;
         self.edit_shell(|shell, limits| edit_cols(shell, span, limits, change))?;
         Ok(self)
     }
@@ -849,7 +908,7 @@ impl WorksheetMut<'_> {
         rows: impl IntoRows,
         change: impl Fn(&mut RowEdit),
     ) -> Result<&mut Self> {
-        let (first, last) = rows.into_rows().map_err(|e| self.context(e))?;
+        let (first, last) = span::rows(rows).map_err(|e| self.context(e))?;
         let shell = self.wb.shell(self.i)?;
         for row in first..=last {
             change(shell.row_mut(row));
@@ -911,6 +970,7 @@ impl WorksheetMut<'_> {
         change: impl FnOnce(Vec<u8>, &str, &Limits) -> Result<Vec<u8>>,
     ) -> Result<&mut Self> {
         self.edit_shell(|shell, limits| {
+            shell.guard("sheetViews")?;
             let p = shell.prefix.clone();
             let stored = shell.raw("sheetViews").map(<[u8]>::to_vec);
             let usable = match &stored {
@@ -936,8 +996,9 @@ impl WorksheetMut<'_> {
     ///
     /// # Errors
     ///
-    /// `Corrupt` when the sheet cannot be read.
+    /// `InvalidInput` for a tint outside -1 to 1; `Corrupt` when the sheet cannot be read.
     pub fn set_tab_color(&mut self, color: Color) -> Result<&mut Self> {
+        super::sheet::check_color(color).map_err(|e| self.context(e))?;
         self.edit_shell(|shell, limits| {
             let xml = (color != Color::Auto).then(|| color_xml(&shell.prefix, "tabColor", color));
             shell.set_child("sheetPr", "tabColor", xml.as_deref(), &SHEET_PR, limits)
@@ -996,6 +1057,7 @@ impl WorksheetMut<'_> {
             return Err(self.invalid("a sheet password needs 1 to 15 plain ASCII characters"));
         }
         self.edit_shell(|shell, _| {
+            shell.guard("sheetProtection")?;
             let mut xml = format!("<{}sheetProtection", shell.prefix);
             if let Some(p) = password {
                 xml.push_str(&format!(r#" password="{:04X}""#, password_hash(p)));
@@ -1021,6 +1083,7 @@ impl WorksheetMut<'_> {
     /// `Corrupt` when the sheet cannot be read.
     pub fn unprotect(&mut self) -> Result<&mut Self> {
         self.edit_shell(|shell, _| {
+            shell.guard("sheetProtection")?;
             shell.put("sheetProtection", None);
             Ok(())
         })?;
@@ -1088,6 +1151,7 @@ pub(super) fn append_to_list(
     item: &str,
     limits: &Limits,
 ) -> Result<()> {
+    shell.guard(list)?;
     let (raw, counted) = match shell.raw(list) {
         Some(raw) => (raw.to_vec(), None),
         // Excel counts every list but the links.
@@ -1115,6 +1179,7 @@ pub(super) fn remove_from_list(
     limits: &Limits,
     doomed: impl Fn(&Elem) -> bool,
 ) -> Result<Vec<Elem>> {
+    shell.guard(list)?;
     let Some(raw) = shell.raw(list) else {
         return Ok(Vec::new());
     };

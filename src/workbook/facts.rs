@@ -6,9 +6,10 @@
 //! checking an edit does not rescan the sheet.
 
 use super::rel_is;
+use crate::model::span::Merges;
 use crate::model::{CellRef, SharedStrings, Styles};
 use crate::package::Package;
-use crate::sheet::{FormulaKind, SheetReader, parse_range};
+use crate::sheet::{FormulaKind, SheetReader, merged_ranges, parse_range};
 use crate::xml::{Event, XmlReader, local_name};
 use crate::{Error, Limits, Result, Table};
 use std::collections::{HashMap, HashSet};
@@ -28,6 +29,8 @@ pub(super) struct SheetFacts {
     headers: Vec<(CellRef, CellRef)>,
     /// The full ranges of tables.
     pub(super) tables: Vec<(CellRef, CellRef)>,
+    /// Merged ranges.
+    pub(super) merges: Merges,
 }
 
 fn contains(range: &(CellRef, CellRef), at: CellRef) -> bool {
@@ -70,6 +73,8 @@ impl SheetFacts {
                 FormulaKind::None | FormulaKind::Plain => {}
             }
         }
+        // Merges that cannot be read do not block the sheet's other edits.
+        facts.merges = Merges::new(merged_ranges(xml, limits).unwrap_or_default());
         // Each distinct part counts once against the archive's total size bound.
         let mut seen = HashSet::new();
         for rel in pkg.rels(part)?.items {

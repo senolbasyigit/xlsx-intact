@@ -174,7 +174,7 @@ fn excel_accepts_styled_edits() {
     let mut wb = Workbook::open(fixture("styled.xlsx")).unwrap();
     wb.sheet_mut("Sheet1")
         .unwrap()
-        .set("B5", "yeni")
+        .set("B6", "yeni")
         .unwrap()
         .set("B7", 50.0)
         .unwrap()
@@ -472,6 +472,8 @@ fn excel_accepts_links_and_comments() {
             .unwrap()
             .set_hyperlink("A2", Link::to_cell("Ali'nin", "C3").tooltip("git"))
             .unwrap()
+            .set_hyperlink("A3", "http://[::1]:8080/a[1]")
+            .unwrap()
             .set_comment("B2", Comment::new("Kontrol <et>\nikinci").by("Şenol"))
             .unwrap()
             .set_comment("XFD1048576", "son")
@@ -486,7 +488,7 @@ fn excel_accepts_links_and_comments() {
         "$wb.Worksheets.Item(2).Range('B2').Comment.Author",
         "$wb.Worksheets.Item(2).Range('B2').Comment.Visible",
     ]);
-    let expected = "2|son|'Ali''nin'!C3|2|Kontrol <et>/ikinci|Şenol|False";
+    let expected = "3|son|'Ali''nin'!C3|2|Kontrol <et>/ikinci|Şenol|False";
     accept_where(&wb.to_bytes().unwrap(), "links.xlsx", &checks, expected);
 
     // A drawing that Excel wrote, with a box added, replaced and removed.

@@ -53,6 +53,30 @@ impl Default for Limits {
     }
 }
 
+/// Bounds what reading copies. A small file can name one long text from many
+/// places; without a bound the copies add up to gigabytes.
+pub(crate) struct Budget(u64);
+
+impl Budget {
+    pub(crate) fn new(limits: &Limits) -> Self {
+        Budget(limits.max_part_size)
+    }
+
+    /// Takes `bytes` from the budget.
+    pub(crate) fn take(&mut self, bytes: usize) -> crate::Result<()> {
+        let left = u64::try_from(bytes)
+            .ok()
+            .and_then(|b| self.0.checked_sub(b));
+        self.0 = left.ok_or_else(|| crate::Error::limit("max_part_size"))?;
+        Ok(())
+    }
+
+    pub(crate) fn copy(&mut self, s: &str) -> crate::Result<String> {
+        self.take(s.len())?;
+        Ok(s.to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

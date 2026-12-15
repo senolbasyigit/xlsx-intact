@@ -2,6 +2,7 @@
 //! Excel keeps as defined names.
 
 use super::{Workbook, WorksheetMut, names, part_context};
+use crate::model::span;
 use crate::model::{CellRef, IntoCellRange, IntoColumns, IntoRows};
 use crate::xml::tree::{Elem, insert_child, splice, without};
 use crate::xml::{escape_attr, escape_text};
@@ -260,7 +261,7 @@ impl WorksheetMut<'_> {
     /// `InvalidInput` for bad rows; `Corrupt` when the workbook part cannot
     /// be read.
     pub fn repeat_rows(&mut self, rows: impl IntoRows) -> Result<&mut Self> {
-        let (a, b) = rows.into_rows().map_err(|e| self.context(e))?;
+        let (a, b) = span::rows(rows).map_err(|e| self.context(e))?;
         let f = format!("{}!${}:${}", quoted(self.name()), a + 1, b + 1);
         self.put_local("_xlnm.Print_Titles", Some(&f))
     }
@@ -276,8 +277,8 @@ impl WorksheetMut<'_> {
         rows: impl IntoRows,
         columns: impl IntoColumns,
     ) -> Result<&mut Self> {
-        let (a, b) = rows.into_rows().map_err(|e| self.context(e))?;
-        let (c, d) = columns.into_columns().map_err(|e| self.context(e))?;
+        let (a, b) = span::rows(rows).map_err(|e| self.context(e))?;
+        let (c, d) = span::columns(columns).map_err(|e| self.context(e))?;
         let s = quoted(self.name());
         let (c, d) = (CellRef::col_name(c), CellRef::col_name(d));
         let f = format!("{s}!${c}:${d},{s}!${}:${}", a + 1, b + 1);

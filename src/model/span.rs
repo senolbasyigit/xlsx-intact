@@ -194,6 +194,61 @@ pub(crate) fn range_text((a, b): (CellRef, CellRef)) -> String {
     }
 }
 
+/// Checks what a custom [`IntoCellRange`] returned.
+pub(crate) fn cell_range(r: impl IntoCellRange) -> Result<(CellRef, CellRef)> {
+    let (a, b) = r.into_cell_range()?;
+    let a = CellRef::new(a.row, a.col)?;
+    (a, CellRef::new(b.row, b.col)?).into_cell_range()
+}
+
+/// Checks what a custom [`IntoColumns`] returned.
+pub(crate) fn columns(c: impl IntoColumns) -> Result<(u16, u16)> {
+    match c.into_columns()? {
+        (a, b) if a <= b && b < MAX_COLS => Ok((a, b)),
+        (a, b) => Err(Error::invalid_input(format!("columns {a} to {b}"))),
+    }
+}
+
+/// Checks what a custom [`IntoRows`] returned.
+pub(crate) fn rows(r: impl IntoRows) -> Result<(u32, u32)> {
+    match r.into_rows()? {
+        (a, b) if a <= b && b < MAX_ROWS => Ok((a, b)),
+        (a, b) => Err(Error::invalid_input(format!("rows {a} to {b}"))),
+    }
+}
+
+/// Merged ranges, ready to say which one hides a cell.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Merges {
+    /// By their first row, with the last row any range so far reaches.
+    ranges: Vec<((CellRef, CellRef), u32)>,
+}
+
+impl Merges {
+    pub(crate) fn new(mut ranges: Vec<(CellRef, CellRef)>) -> Self {
+        ranges.sort_unstable();
+        let mut reach = 0;
+        let with_reach = ranges.into_iter().map(|r| {
+            reach = reach.max(r.1.row);
+            (r, reach)
+        });
+        Merges {
+            ranges: with_reach.collect(),
+        }
+    }
+
+    /// The merge that covers `at` without `at` being its first cell.
+    pub(crate) fn hiding(&self, at: CellRef) -> Option<(CellRef, CellRef)> {
+        let end = self.ranges.partition_point(|(r, _)| r.0.row <= at.row);
+        self.ranges[..end]
+            .iter()
+            .rev()
+            .take_while(|(_, reach)| *reach >= at.row)
+            .map(|(r, _)| *r)
+            .find(|r| r.0 != at && overlap(*r, (at, at)))
+    }
+}
+
 /// A space-separated range list (`sqref`).
 pub(crate) fn parse_sqref(s: &str) -> Option<Vec<(CellRef, CellRef)>> {
     s.split_ascii_whitespace()

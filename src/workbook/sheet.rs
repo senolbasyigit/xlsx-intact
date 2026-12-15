@@ -1,7 +1,8 @@
 //! [`Worksheet`] (reading) and [`WorksheetMut`] (editing).
 
 use super::{Workbook, sheet_context};
-use crate::model::{CellRef, CellValue, IntoCellRef, SharedStrings, Style, Styles};
+use crate::model::span::range_text;
+use crate::model::{CellRef, CellValue, Color, Fill, IntoCellRef, SharedStrings, Style, Styles};
 use crate::sheet::{Cell, CellEdit, DATE1904_OFFSET, SheetReader, merged_ranges};
 use crate::xml::{Event, XmlReader, local_name};
 use crate::{Error, Result};
@@ -74,6 +75,10 @@ impl<'a> Worksheet<'a> {
     #[must_use]
     pub fn name(&self) -> &str {
         self.name
+    }
+
+    pub(crate) fn limits(&self) -> &crate::Limits {
+        &self.wb.limits
     }
 
     /// The cell at `at` (such as `"B7"`, a [`CellRef`] or a 0-based
@@ -294,6 +299,21 @@ impl<'a> WorksheetMut<'a> {
         }
     }
 
+    /// Refuses content in a cell that a merge hides: nobody would see it.
+    fn check_visible(&mut self, at: CellRef) -> Result<()> {
+        match self.hiding_merge(at)? {
+            Some(m) => {
+                let e = Error::invalid_input(format!(
+                    "the merged range {} hides this cell; write to {}",
+                    range_text(m),
+                    m.0
+                ));
+                Err(self.cell_error(at, e))
+            }
+            None => Ok(()),
+        }
+    }
+
     /// The cell format stored in the sheet (0 for a missing cell).
     fn stored_style(&mut self, at: CellRef) -> Result<u32> {
         let i = self.i;
@@ -321,8 +341,9 @@ impl<'a> WorksheetMut<'a> {
     /// # Errors
     ///
     /// `InvalidInput` for a bad reference, a number that is NaN or
-    /// infinite, text longer than 32 767 characters, or a date before
-    /// 1904-01-01 in a 1904 workbook. `Unsupported` (until a later version)
+    /// infinite, text longer than 32 767 characters, a date before
+    /// 1904-01-01 in a 1904 workbook, or a value for a cell that a merged
+    /// range hides. `Unsupported` (until a later version)
     /// for the master cell of a shared formula, any cell of an array formula
     /// and a cell in a table's header row; their format can still be set.
     /// `Corrupt` when the sheet or style sheet cannot be read. Errors name
@@ -372,6 +393,9 @@ impl<'a> WorksheetMut<'a> {
             return Err(self.cell_error(at, e));
         }
         self.check_content_edit(at)?;
+        if *value != CellValue::Empty {
+            self.check_visible(at)?;
+        }
         if matches!(value, CellValue::DateTime(_)) {
             let xf = match self.pending_style(at) {
                 Some(xf) => xf,
@@ -399,8 +423,8 @@ impl<'a> WorksheetMut<'a> {
     ///
     /// `InvalidInput` for a bad reference, an empty formula, a character
     /// outside XML 1.0, more than 8 192 characters, a string literal, quoted sheet name or
-    /// structured reference that is not closed, or parentheses that do not
-    /// balance (outside those);
+    /// structured reference that is not closed, parentheses that do not
+    /// balance (outside those), or a cell that a merged range hides;
     /// `Unsupported` and `Corrupt` as for [`set`](Self::set).
     pub fn set_formula(&mut self, at: impl IntoCellRef, f: &str) -> Result<&mut Self> {
         let at = self.at(at)?;
@@ -408,6 +432,7 @@ impl<'a> WorksheetMut<'a> {
             return Err(self.cell_error(at, e));
         }
         self.check_content_edit(at)?;
+        self.check_visible(at)?;
         let style = self.pending_style(at);
         self.edits().insert(
             at,
@@ -712,9 +737,51 @@ pub(super) fn check_formula(f: &str) -> Result<()> {
 
 /// Checks what of a style Excel could refuse.
 pub(super) fn check_style(s: &Style) -> Result<()> {
+    let bad = |m: String| Err(Error::invalid_input(m));
+    if let Some(name) = &s.font.name {
+        let len = name.encode_utf16().count();
+        if !(1..=31).contains(&len) || name.chars().any(|c| !crate::xml::is_xml_char(c)) {
+            return bad("a font name needs 1 to 31 characters that XML can hold".into());
+        }
+    }
+    if let Some(size) = s.font.size.filter(|n| !(1.0..=409.0).contains(n)) {
+        return bad(format!("font size {size} is outside 1 to 409"));
+    }
+    if !matches!(s.align.rotation, 0..=180 | 255) {
+        return bad(format!(
+            "text rotation {} is neither 0 to 180 nor 255",
+            s.align.rotation
+        ));
+    }
+    check_color(s.font.color)?;
+    match s.fill {
+        Fill::Solid(c) => check_color(c)?,
+        Fill::Pattern { fg, bg, .. } => {
+            check_color(fg)?;
+            check_color(bg)?;
+        }
+        Fill::None | Fill::Other => {}
+    }
+    let b = &s.borders;
+    for line in [b.left, b.right, b.top, b.bottom, b.diagonal]
+        .into_iter()
+        .flatten()
+    {
+        check_color(line.color)?;
+    }
     s.number_format
         .as_deref()
         .map_or(Ok(()), check_number_format)
+}
+
+/// Checks the tint of a theme color.
+pub(super) fn check_color(c: Color) -> Result<()> {
+    match c {
+        Color::Theme { tint, .. } if !(-1.0..=1.0).contains(&tint) => Err(Error::invalid_input(
+            format!("color tint {tint} is outside -1 to 1"),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Checks a number format code: at most 255 characters, no control

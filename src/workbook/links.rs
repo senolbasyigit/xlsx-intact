@@ -7,6 +7,7 @@
 
 use super::layout::{append_to_list, remove_from_list};
 use super::{MAIN_NS, Workbook, Worksheet, WorksheetMut, part_context, rel_is};
+use crate::limits::Budget;
 use crate::model::span::overlap;
 use crate::model::{CellRef, IntoCellRef, MAX_COLS, MAX_ROWS};
 use crate::package::Relationships;
@@ -183,6 +184,11 @@ fn check_url(url: &str) -> Result<String> {
         return bad("it contains a control character");
     }
     let mut out = String::with_capacity(url.len());
+    // `http://[::1]:80/`: the brackets of an address are part of the host.
+    let host = url.find("://").map_or(0, |i| i + 3);
+    let host_end = url[host..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| host + i);
     for (i, c) in url.char_indices() {
         let hex = |n: usize| {
             url.as_bytes()
@@ -190,6 +196,7 @@ fn check_url(url: &str) -> Result<String> {
                 .is_some_and(|b| b.is_ascii_hexdigit())
         };
         match c {
+            '[' | ']' if host > 0 && (host..host_end).contains(&i) => out.push(c),
             ' ' | '"' | '<' | '>' | '[' | ']' | '`' | '^' | '{' | '}' => {
                 out.push_str(&format!("%{:02X}", u32::from(c)));
             }
@@ -225,6 +232,29 @@ impl Workbook {
             Some(shell) => Ok(shell.rels.clone()),
             None => self.pkg.rels(self.worksheet_part(i)?),
         }
+    }
+
+    /// Refuses to edit `part` for sheet `i` when another sheet uses it too.
+    fn check_not_shared(&self, i: usize, part: &str) -> Result<()> {
+        for j in (0..self.sheets.len()).filter(|j| *j != i) {
+            let Ok(sheet) = self.worksheet_part(j) else {
+                continue;
+            };
+            let rels = self.sheet_rels(j)?;
+            let shared = rels.items.iter().filter(|r| !r.external).any(|r| {
+                self.pkg
+                    .checked_target(sheet, &r.target)
+                    .is_ok_and(|t| self.pkg.stored_name(&t) == self.pkg.stored_name(part))
+            });
+            if shared {
+                return Err(Error::unsupported(format!(
+                    "sheet '{}' uses the same part",
+                    self.sheets[j].name
+                ))
+                .context(part_context(part)));
+            }
+        }
+        Ok(())
     }
 
     /// The comments part of sheet `i`: pending, else stored.
@@ -292,6 +322,7 @@ impl Worksheet<'_> {
             return Ok(Vec::new());
         };
         let rels = self.wb.sheet_rels(self.i)?;
+        let mut budget = Budget::new(&self.wb.limits);
         let mut out = Vec::new();
         for h in list.all("hyperlink") {
             let range = h
@@ -300,7 +331,8 @@ impl Worksheet<'_> {
                 .ok_or_else(|| Error::corrupt("a hyperlink has no valid ref"))?;
             let url = Shell::rel_id(h)
                 .and_then(|id| rels.items.iter().find(|r| r.id == id))
-                .map(|r| r.target.clone());
+                .map(|r| budget.copy(&r.target))
+                .transpose()?;
             out.push((
                 range,
                 Link {
@@ -330,6 +362,7 @@ impl Worksheet<'_> {
         let root =
             Elem::parse(&xml, &self.wb.limits).map_err(|e| e.context(part_context(&part)))?;
         let authors = authors(&root);
+        let mut budget = Budget::new(&self.wb.limits);
         let mut out = Vec::new();
         for c in root
             .child("commentList")
@@ -342,10 +375,8 @@ impl Worksheet<'_> {
                 .ok_or_else(|| {
                     Error::corrupt("a comment has no valid ref").context(part_context(&part))
                 })?;
-            let author = c
-                .num::<usize>("authorId")
-                .and_then(|i| authors.get(i).cloned())
-                .unwrap_or_default();
+            let author = c.num::<usize>("authorId").and_then(|i| authors.get(i));
+            let author = budget.copy(author.map_or("", String::as_str))?;
             out.push((
                 at,
                 Comment {
@@ -386,6 +417,7 @@ impl WorksheetMut<'_> {
             check_text("link location", location.unwrap_or_default(), MAX_URL)?;
             let tooltip = link.tooltip.as_deref().unwrap_or_default();
             check_text("screen tip", tooltip, MAX_TOOLTIP)?;
+            shell.guard("hyperlinks")?;
             let links = shell.elem("hyperlinks", limits)?;
             let mut count = 0;
             for h in links.iter().flat_map(|l| l.all("hyperlink")) {
@@ -402,10 +434,12 @@ impl WorksheetMut<'_> {
                     "the sheet already has {count} links (Excel's limit is {MAX_LINKS})"
                 )));
             }
+            // Before anything changes: an unreadable sheet has no free id.
+            let [id, _] = shell.fresh_rel_ids()?;
             drop_links(shell, at, limits)?;
             let mut xml = format!(r#"<{}hyperlink ref="{at}""#, shell.prefix);
             if let Some(url) = url {
-                let id = shell.add_rel("hyperlink", url, true);
+                shell.add_rel(&id, "hyperlink", url, true);
                 xml.push_str(&shell.rel_attr(&id));
             }
             for (name, value) in [("location", location), ("tooltip", link.tooltip.as_deref())] {
@@ -496,10 +530,11 @@ impl WorksheetMut<'_> {
                 ctx(e, &vml.0)
             })?;
             let shell = wb.shell(i)?;
-            let rel_id = match text.2 {
-                Some(id) => id,
-                None => shell.add_rel("comments", String::new(), false),
-            };
+            let [text_id, vml_id] = shell.fresh_rel_ids()?;
+            let rel_id = text.2.unwrap_or_else(|| {
+                shell.add_rel(&text_id, "comments", String::new(), false);
+                text_id
+            });
             shell.comments = Some(PartEdit {
                 part: text.0,
                 rel_id,
@@ -508,10 +543,11 @@ impl WorksheetMut<'_> {
             let rel_id = match vml.2 {
                 Some(id) => id,
                 None => {
-                    let id = shell.add_rel("vmlDrawing", String::new(), false);
-                    let xml = format!("<{}legacyDrawing{}/>", shell.prefix, shell.rel_attr(&id));
+                    shell.add_rel(&vml_id, "vmlDrawing", String::new(), false);
+                    let attr = shell.rel_attr(&vml_id);
+                    let xml = format!("<{}legacyDrawing{attr}/>", shell.prefix);
                     shell.put("legacyDrawing", Some(xml.into_bytes()));
-                    id
+                    vml_id
                 }
             };
             shell.vml = Some(PartEdit {
@@ -562,7 +598,9 @@ fn load_comments(wb: &mut Workbook, i: usize) -> Result<SheetPart> {
         let xml = wb.pkg.part(&part)?.ok_or_else(|| {
             Error::corrupt("the comments part is missing").context(part_context(&part))
         })?;
-        return Ok((Some(part), xml.into_owned(), Some(id)));
+        let xml = xml.into_owned();
+        wb.check_not_shared(i, &part)?;
+        return Ok((Some(part), xml, Some(id)));
     }
     let xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n\
@@ -578,20 +616,23 @@ fn load_vml(wb: &mut Workbook, i: usize) -> Result<SheetPart> {
     if let Some(v) = &shell.vml {
         return Ok((v.part.clone(), v.xml.clone(), Some(v.rel_id.clone())));
     }
+    shell.guard("legacyDrawing")?;
     let drawing = shell.elem("legacyDrawing", &limits)?;
     if let Some(id) = drawing.as_ref().and_then(Shell::rel_id) {
         let target = shell
             .rels
             .items
             .iter()
-            .find(|r| r.id == id && !r.external)
+            .find(|r| r.id == id && !r.external && rel_is(&r.rel_type, "vmlDrawing"))
             .map(|r| r.target.clone())
             .ok_or_else(|| Error::corrupt("the legacy drawing has no relationship"))?;
         let part = wb.pkg.checked_target(&sheet, &target)?;
         let xml = wb.pkg.part(&part)?.ok_or_else(|| {
             Error::corrupt("the legacy drawing part is missing").context(part_context(&part))
         })?;
-        return Ok((Some(part), xml.into_owned(), Some(id.to_owned())));
+        let xml = xml.into_owned();
+        wb.check_not_shared(i, &part)?;
+        return Ok((Some(part), xml, Some(id.to_owned())));
     }
     let xml = format!(
         "<xml xmlns:v=\"{V_NS}\" xmlns:o=\"{O_NS}\" xmlns:x=\"{X_NS}\">\
@@ -623,6 +664,9 @@ fn find_comment(root: &Elem, at: CellRef) -> Result<Option<&Elem>> {
 /// has none.
 fn drop_comment(xml: &[u8], at: CellRef, limits: &Limits) -> Result<Option<Vec<u8>>> {
     let root = Elem::parse(xml, limits)?;
+    if root.local() != "comments" {
+        return Err(Error::corrupt("the root element is not <comments>"));
+    }
     Ok(find_comment(&root, at)?.map(|c| without(xml, &[c])))
 }
 
@@ -697,6 +741,9 @@ fn edit_shape(
     limits: &Limits,
 ) -> Result<Vec<u8>> {
     let root = Elem::parse(xml, limits)?;
+    if root.name != "xml" {
+        return Err(Error::corrupt("the root element is not <xml>"));
+    }
     let is_box = |s: &&Elem| {
         s.local() == "shape"
             && s.child("ClientData").is_some_and(|d| {
@@ -793,22 +840,15 @@ fn shape(at: CellRef, text: &str, id: u32) -> String {
 }
 
 impl Shell {
-    /// Adds a relationship of transitional type `kind`; returns its id.
-    fn add_rel(&mut self, kind: &str, target: String, external: bool) -> String {
-        // An id the sheet names without having the relationship is taken:
-        // reusing it would give that element our target.
-        let id = (self.rels.items.len() + 1..)
-            .map(|n| format!("rId{n}"))
-            .find(|id| !self.rels.items.iter().any(|r| r.id == *id) && !self.names_rel(id))
-            .unwrap_or_default();
+    /// Adds relationship `id` of transitional type `kind`.
+    fn add_rel(&mut self, id: &str, kind: &str, target: String, external: bool) {
         self.rels.items.push(crate::package::Relationship {
-            id: id.clone(),
+            id: id.to_owned(),
             rel_type: format!("{}/{kind}", REL_NAMESPACES[0]),
             target,
             external,
         });
         self.touch();
-        id
     }
 }
 

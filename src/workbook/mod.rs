@@ -976,4 +976,6 @@ impl Workbook {
 }
 
 #[cfg(test)]
+mod hostile;
+#[cfg(test)]
 mod tests;

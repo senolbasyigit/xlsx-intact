@@ -31,7 +31,7 @@ fn open_save_without_edits_is_identical() {
 fn single_cell_edit_touches_only_sheet_sst_and_calc_pr() {
     let original = fixture_bytes("styled.xlsx");
     let mut wb = Workbook::from_bytes(original.clone()).unwrap();
-    wb.sheet_mut("Sheet1").unwrap().set("B5", "yeni").unwrap();
+    wb.sheet_mut("Sheet1").unwrap().set("A5", "yeni").unwrap();
     let out = wb.to_bytes().unwrap();
     assert_eq!(
         changed_entries(&original, &out),
@@ -42,7 +42,7 @@ fn single_cell_edit_touches_only_sheet_sst_and_calc_pr() {
         ]
     );
     let wb = Workbook::from_bytes(out).unwrap();
-    let cell = wb.sheet("Sheet1").unwrap().cell("B5").unwrap();
+    let cell = wb.sheet("Sheet1").unwrap().cell("A5").unwrap();
     assert_eq!(cell.value, CellValue::Text("yeni".into()));
 }
 

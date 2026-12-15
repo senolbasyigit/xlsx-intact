@@ -1,8 +1,9 @@
 //! Data validation (§18.3.1.33) and conditional formatting (§18.3.1.18).
 
 use super::layout::{append_to_list, remove_from_list};
-use super::sheet::{check_formula, check_style};
+use super::sheet::{check_color, check_formula, check_style};
 use super::{Worksheet, WorksheetMut};
+use crate::limits::Budget;
 use crate::model::span::{covers, overlap, range_text};
 use crate::model::{CellRef, Color, IntoCellRange, Style, color_xml};
 use crate::sheet::shell::{Shell, sqref, sqref_text};
@@ -736,6 +737,11 @@ impl ConditionalFormat {
             Rule::Bar(Color::Auto) => return bad("a data bar needs an explicit color"),
             _ => {}
         }
+        match &self.rule {
+            Rule::Scale(colors) => colors.iter().try_for_each(|c| check_color(*c))?,
+            Rule::Bar(c) => check_color(*c)?,
+            _ => {}
+        }
         // Finds bad operands and formulas.
         self.xml("", CellRef { row: 0, col: 0 }, 1, None).map(drop)
     }
@@ -890,11 +896,14 @@ impl Worksheet<'_> {
     pub fn conditional_formats(&self) -> Result<Vec<ConditionalFormatInfo>> {
         let read = || {
             let mut out = Vec::new();
+            let mut budget = Budget::new(&self.wb.limits);
             for raw in self.shell()?.raws("conditionalFormatting") {
                 let e = Elem::parse(raw, &self.wb.limits)?;
+                let ranges = sqref(&e)?;
                 for r in e.all("cfRule") {
+                    budget.take(std::mem::size_of_val(ranges.as_slice()))?;
                     out.push(ConditionalFormatInfo {
-                        ranges: sqref(&e)?,
+                        ranges: ranges.clone(),
                         kind: r.attr("type").unwrap_or_default().to_owned(),
                         formulas: r
                             .all("formula")
@@ -927,7 +936,8 @@ impl WorksheetMut<'_> {
     /// `InvalidInput` for a bad range, formula or list, or texts over
     /// Excel's limits (32 characters for titles, 255 for messages);
     /// `Unsupported` when a rule covers only part of the range (its formulas
-    /// would have to move, which comes with 0.5), remove that one first, or when
+    /// would have to move, which comes with 0.5) or the first cell of several
+    /// ranges its relative formulas count from, or when
     /// a rule in the range is stored as an extension;
     /// `Corrupt` when the sheet cannot be read.
     pub fn add_validation(
@@ -984,6 +994,7 @@ impl WorksheetMut<'_> {
             .map_err(|e| self.context(e.context(format!("range {}", range_text(range)))))?;
         // Reads the sheet before anything is added to the style sheet.
         let last = self.edit_shell(|shell, limits| {
+            shell.guard("conditionalFormatting")?;
             let mut last = 0;
             for raw in shell.raws("conditionalFormatting") {
                 let e = Elem::parse(raw, limits)?;
@@ -1005,6 +1016,7 @@ impl WorksheetMut<'_> {
                 r#"<{p}conditionalFormatting sqref="{}">{rule}</{p}conditionalFormatting>"#,
                 range_text(range)
             );
+            shell.guard("conditionalFormatting")?;
             shell.add("conditionalFormatting", xml.into_bytes());
             Ok(())
         })?;
@@ -1026,6 +1038,7 @@ impl WorksheetMut<'_> {
                     "some conditional formats of the sheet are stored as an extension, which cannot be edited yet",
                 ));
             }
+            shell.guard("conditionalFormatting")?;
             shell.remove_all("conditionalFormatting");
             Ok(())
         })?;
@@ -1067,9 +1080,25 @@ fn check_cut(shell: &Shell, range: Range, limits: &Limits) -> Result<()> {
             range_text(r)
         )));
     }
+    shell.guard("dataValidations")?;
     let list = shell.elem("dataValidations", limits)?;
     for v in list.iter().flat_map(|l| l.all("dataValidation")) {
-        for r in sqref(v)? {
+        // Relative references count from the rule's first cell.
+        let ranges = sqref(v)?;
+        let left: Vec<_> = ranges.iter().filter(|r| !overlap(**r, range)).collect();
+        let first = ranges.first().map(|r| r.0);
+        let corner = |r: &mut dyn Iterator<Item = Range>| {
+            r.map(|(a, _)| (a.row, a.col))
+                .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+        };
+        let moved = first != left.first().map(|r| r.0)
+            || corner(&mut ranges.iter().copied()) != corner(&mut left.iter().map(|r| **r));
+        if !left.is_empty() && moved && v.children.iter().any(|f| has_relative_ref(&f.text)) {
+            return Err(Error::unsupported(
+                "removing the first cell of a data validation rule would move its formulas",
+            ));
+        }
+        for r in ranges {
             if overlap(r, range) && !covers(range, r) {
                 return Err(Error::unsupported(format!(
                     "a data validation rule covers {}, only part of which is in the range",
@@ -1079,6 +1108,41 @@ fn check_cut(shell: &Shell, range: Range, limits: &Limits) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether a formula may hold a reference that is not absolute (`A1`,
+/// `$A1`, `A:A`). Texts are skipped; when in doubt the answer is yes.
+fn has_relative_ref(f: &str) -> bool {
+    // Outside double quotes, names and references are runs of these.
+    f.split('"').step_by(2).any(|part| {
+        let is_name = |c: char| c.is_alphanumeric() || matches!(c, '$' | '_' | '.' | '\\');
+        let mut at = 0;
+        while let Some(start) = part[at..].find(is_name).map(|i| at + i) {
+            let end = part[start..]
+                .find(|c| !is_name(c))
+                .map_or(part.len(), |i| start + i);
+            let token = &part[start..end];
+            at = end;
+            let called = part[end..].starts_with(['(', '!']);
+            let spans = part[end..].starts_with(':') || part[..start].ends_with(':');
+            let bare = token.replace('$', "");
+            let letters = bare.trim_end_matches(|c: char| c.is_ascii_digit());
+            let digits = bare.len() - letters.len();
+            let column = (1..=3).contains(&letters.len())
+                && letters.bytes().all(|b| b.is_ascii_alphabetic());
+            let dollars = token.matches('$').count();
+            let relative = match (column, digits > 0) {
+                (true, true) => dollars < 2,
+                (true, false) => spans && dollars < 1,
+                (false, true) => letters.is_empty() && spans && dollars < 1,
+                (false, false) => false,
+            };
+            if relative && !called {
+                return true;
+            }
+        }
+        false
+    })
 }
 
 /// Takes the ranges inside `range` away from the rules, and the rules left
