@@ -42,7 +42,7 @@ broken report.
   their original compressed data and records. VBA projects, charts,
   drawings, pivot tables, comments, custom XML and parts this crate has
   never heard of survive the round trip.
-- 🪞 **Open + save with no edits gives back the identical file.** Not an
+- 🎯 **Open + save with no edits gives back the identical file.** Not an
   equivalent one: the same bytes.
 - ✅ **Excel opens the result without a repair prompt.** The acceptance
   suite opens every kind of file this crate writes in desktop Excel and
