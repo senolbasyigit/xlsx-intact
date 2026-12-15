@@ -56,6 +56,113 @@ fn bare_workbook() -> Workbook {
 }
 
 #[test]
+fn mut_cell_sees_pending_edit() {
+    let mut wb = bare_workbook();
+    let mut sheet = wb.sheet_mut("Data").unwrap();
+    sheet.set("A1", "new").unwrap();
+    assert_eq!(
+        sheet.cell("A1").unwrap().value,
+        CellValue::Text("new".into())
+    );
+    assert_eq!(sheet.cell("B2").unwrap().value, CellValue::Number(1.0));
+    assert_eq!(
+        sheet.used_range(),
+        Some(("A1".parse().unwrap(), "B2".parse().unwrap()))
+    );
+}
+
+#[test]
+fn mut_reads_match_the_pending_worksheet() {
+    let mut wb = basic_1904();
+    let mut sheet = wb.sheet_mut("Sheet1").unwrap();
+    let date_style = sheet.cell("C1").unwrap().style;
+    sheet
+        .set_style_id("B1", date_style)
+        .unwrap()
+        .set("C1", 2.0)
+        .unwrap()
+        .set_formula("D7", "=B1+C1")
+        .unwrap()
+        .set("E3", CellValue::DateTime(46371.0))
+        .unwrap()
+        .clear("A1")
+        .unwrap()
+        .clear("Z99")
+        .unwrap();
+    let cells = ["A1", "B1", "C1", "D7", "E3", "Z99"].map(|at| sheet.cell(at).unwrap());
+    let range = sheet.used_range();
+    let view = wb.sheet("Sheet1").unwrap();
+    for cell in cells {
+        assert_eq!(cell, view.cell(cell.at).unwrap());
+    }
+    assert_eq!(range, view.used_range());
+}
+
+fn with_merges(merges: &str) -> Workbook {
+    let mut wb = bare_workbook();
+    let xml = format!(r#"<worksheet xmlns="{MAIN_NS}"><sheetData/>{merges}</worksheet>"#);
+    wb.pkg
+        .set_part("book/s/data.xml", xml.into_bytes(), None)
+        .unwrap();
+    wb
+}
+
+#[test]
+fn merged_ranges_parsed() {
+    let wb = with_merges(r#"<mergeCells count="1"><mergeCell ref="B2:C2"/></mergeCells>"#);
+    assert_eq!(
+        wb.sheet("Data").unwrap().merged_ranges().unwrap(),
+        [("B2".parse().unwrap(), "C2".parse().unwrap())]
+    );
+}
+
+#[test]
+fn merged_ranges_empty_when_absent() {
+    let wb = bare_workbook();
+    assert!(
+        wb.sheet("Data")
+            .unwrap()
+            .merged_ranges()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn merged_ranges_only_reads_direct_children_in_order() {
+    let wb = with_merges(
+        r#"<x:mergeCells xmlns:x="m" count="4294967295">
+            <x:mergeCell ref="D5:C4"></x:mergeCell><x:mergeCell ref="A1:B1"/>
+            <ext><mergeCell ref="bad"/></ext>
+        </x:mergeCells><extLst><mergeCells><mergeCell ref="bad"/></mergeCells></extLst>"#,
+    );
+    assert_eq!(
+        wb.sheet("Data").unwrap().merged_ranges().unwrap(),
+        [
+            ("C4".parse().unwrap(), "D5".parse().unwrap()),
+            ("A1".parse().unwrap(), "B1".parse().unwrap())
+        ]
+    );
+}
+
+#[test]
+fn merged_ranges_checks_refs_and_depth() {
+    for tag in [r#"<mergeCell ref="A0:B1"/>"#, "<mergeCell/>"] {
+        let wb = with_merges(&format!("<mergeCells>{tag}</mergeCells>"));
+        let err = wb.sheet("Data").unwrap().merged_ranges().unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::Corrupt(_)), "{err}");
+        assert!(err.to_string().starts_with("Sheet 'Data': "), "{err}");
+    }
+    let mut wb = with_merges(r#"<mergeCells><mergeCell ref="A1:B1"/></mergeCells>"#);
+    wb.limits.max_xml_depth = 2;
+    let err = wb.sheet("Data").unwrap().merged_ranges().unwrap_err();
+    assert!(matches!(
+        err.kind(),
+        ErrorKind::LimitExceeded("max_xml_depth")
+    ));
+}
+
+#[test]
 fn non_worksheets_are_listed_but_not_opened() {
     let mut wb = bare_workbook();
     assert_eq!(wb.sheet_names(), ["Data", "Chart", "Lost"]);

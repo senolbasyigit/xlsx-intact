@@ -540,6 +540,52 @@ pub(super) fn formula_kind(tag: &Tag<'_>, at: CellRef) -> Result<FormulaKind> {
     })
 }
 
+/// Reads only direct children of the worksheet's `<mergeCells>`. The
+/// optional `count` is untrusted; grow the list as ranges are encountered.
+pub(crate) fn merged_ranges(xml: &[u8], limits: &Limits) -> Result<Vec<(CellRef, CellRef)>> {
+    let mut reader = XmlReader::new(xml, limits);
+    let mut ranges = Vec::new();
+    let mut depth = 0usize;
+    let mut in_merges = false;
+    while let Some(ev) = reader.next()? {
+        let (tag, empty) = match ev {
+            Event::Start(t) => (t, false),
+            Event::Empty(t) => (t, true),
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+            _ => continue,
+        };
+        match depth {
+            0 if local_name(tag.name) != b"worksheet" => {
+                return Err(Error::corrupt("the root element is not <worksheet>"));
+            }
+            1 => in_merges = local_name(tag.name) == b"mergeCells",
+            2 if in_merges && local_name(tag.name) == b"mergeCell" => {
+                let mut range = None;
+                for attr in tag.attrs() {
+                    let (k, v) = attr?;
+                    if k == b"ref" {
+                        range = Some(parse_range(&v).ok_or_else(|| {
+                            Error::corrupt(format!(
+                                "mergeCell ref '{}' is not a cell range",
+                                shown(&v)
+                            ))
+                        })?);
+                    }
+                }
+                ranges.push(range.ok_or_else(|| Error::corrupt("the mergeCell has no ref"))?);
+            }
+            _ => {}
+        }
+        if !empty {
+            depth += 1;
+        }
+    }
+    Ok(ranges)
+}
+
 /// Parses `A1` or `A1:C3` (either corner order) into (top-left,
 /// bottom-right).
 pub(crate) fn parse_range(s: &str) -> Option<(CellRef, CellRef)> {

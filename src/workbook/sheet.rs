@@ -2,7 +2,7 @@
 
 use super::{Workbook, sheet_context};
 use crate::model::{CellRef, CellValue, IntoCellRef, SharedStrings, Style, Styles};
-use crate::sheet::{Cell, CellEdit, DATE1904_OFFSET, SheetReader, apply};
+use crate::sheet::{Cell, CellEdit, DATE1904_OFFSET, SheetReader, apply, merged_ranges};
 use crate::xml::{Event, XmlReader, local_name};
 use crate::{Error, Result};
 use std::borrow::Cow;
@@ -45,26 +45,26 @@ impl std::fmt::Debug for Worksheet<'_> {
 
 impl<'a> Worksheet<'a> {
     pub(super) fn new(wb: &'a Workbook, i: usize) -> Result<Self> {
-        let name = wb.sheets[i].name.as_str();
-        let raw = wb.sheet_xml(i)?;
-        let sst = wb.sst()?;
-        let styles = wb.styles()?;
+        let mut sheet = Self::stored(wb, i)?;
         let edits = &wb.edits[i];
-        let (xml, sst) = if edits.is_empty() {
-            (raw, Cow::Borrowed(sst))
-        } else {
-            let mut scratch = sst.clone();
-            let xml = apply(&raw, edits, &mut scratch, &wb.limits)
-                .map_err(|e| e.context(sheet_context(name)))?;
-            (Cow::Owned(xml), Cow::Owned(scratch))
-        };
+        if !edits.is_empty() {
+            let xml = apply(&sheet.xml, edits, sheet.sst.to_mut(), &wb.limits)
+                .map_err(|e| e.context(sheet_context(sheet.name)))?;
+            sheet.xml = Cow::Owned(xml);
+            sheet.pending_edits = true;
+        }
+        Ok(sheet)
+    }
+
+    /// The stored sheet, before any edits are applied.
+    fn stored(wb: &'a Workbook, i: usize) -> Result<Self> {
         Ok(Worksheet {
-            name,
-            xml,
-            sst,
-            styles,
+            name: &wb.sheets[i].name,
+            xml: wb.sheet_xml(i)?,
+            sst: Cow::Borrowed(wb.sst()?),
+            styles: wb.styles()?,
             wb,
-            pending_edits: !edits.is_empty(),
+            pending_edits: false,
         })
     }
 
@@ -120,6 +120,17 @@ impl<'a> Worksheet<'a> {
     fn reader(&self) -> SheetReader<'_> {
         SheetReader::new(&self.xml, &self.sst, self.styles, &self.wb.limits)
             .date1904(self.wb.date1904)
+    }
+
+    /// Merged ranges in document order, each as its top-left and bottom-right
+    /// cells. The list is empty when the sheet has no merges.
+    ///
+    /// # Errors
+    ///
+    /// `Corrupt` for malformed XML or a missing or invalid merge reference;
+    /// `LimitExceeded` past the XML depth limit.
+    pub fn merged_ranges(&self) -> Result<Vec<(CellRef, CellRef)>> {
+        merged_ranges(&self.xml, &self.wb.limits).map_err(|e| e.context(sheet_context(self.name)))
     }
 
     /// The first and last cell of the used area: the sheet's own
@@ -457,6 +468,67 @@ impl<'a> WorksheetMut<'a> {
         };
         self.edits().insert(at, edit);
         Ok(self)
+    }
+}
+
+impl WorksheetMut<'_> {
+    /// The cell at `at`, including pending edits, as in [`Worksheet::cell`].
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a bad reference; `Corrupt` when the cell or
+    /// the parts needed to read it cannot be read.
+    pub fn cell(&self, at: impl IntoCellRef) -> Result<Cell> {
+        let at = self.at(at)?;
+        let (mut value, formula, style) = match self.wb.edits[self.i].get(&at) {
+            None => return Worksheet::stored(self.wb, self.i)?.cell(at),
+            // Decode the stored value with its new format, which may change
+            // whether a number is a date.
+            Some(CellEdit::Style(_)) => return Worksheet::new(self.wb, self.i)?.cell(at),
+            Some(CellEdit::Set { value, style }) => (value.clone(), None, *style),
+            Some(CellEdit::Formula { text, style }) => (
+                CellValue::Empty,
+                Some(text.strip_prefix('=').unwrap_or(text).to_owned()),
+                *style,
+            ),
+            // Clear is rare; defer to the canonical applied read so this
+            // never disagrees with `Worksheet::cell` on a cleared cell's style.
+            Some(CellEdit::Clear) => return Worksheet::new(self.wb, self.i)?.cell(at),
+        };
+        // The content edit check already gathered the stored formats.
+        let style = match style {
+            Some(xf) => xf,
+            None => self.wb.facts[self.i]
+                .as_ref()
+                .ok_or_else(|| Error::corrupt("sheet facts not gathered"))?
+                .style(at)
+                .map_err(|e| self.cell_error(at, e))?,
+        };
+        if let CellValue::Number(n) | CellValue::DateTime(n) = value {
+            value = if self.wb.styles()?.is_date(style) {
+                let offset = if self.wb.date1904 {
+                    DATE1904_OFFSET
+                } else {
+                    0.0
+                };
+                CellValue::DateTime(n + offset)
+            } else {
+                CellValue::Number(n)
+            };
+        }
+        Ok(Cell {
+            at,
+            value,
+            formula,
+            style,
+        })
+    }
+
+    /// The used area including pending edits, as in [`Worksheet::used_range`].
+    /// Returns `None` for an empty or unreadable sheet.
+    #[must_use]
+    pub fn used_range(&self) -> Option<(CellRef, CellRef)> {
+        Worksheet::new(self.wb, self.i).ok()?.used_range()
     }
 }
 
