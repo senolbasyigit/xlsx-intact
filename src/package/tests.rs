@@ -127,7 +127,6 @@ fn override_change_keeps_following_records() {
 // Review finding Ö13
 #[cfg(unix)]
 #[test]
-#[ignore = "requires a Unix host with umask 0022 to reproduce the permissions change"]
 fn atomic_save_preserves_private_mode() {
     use std::os::unix::fs::PermissionsExt;
     let dir = TempDir::new("private");
