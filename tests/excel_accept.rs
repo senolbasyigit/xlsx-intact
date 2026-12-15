@@ -195,3 +195,85 @@ fn excel_accepts_macro_and_chart_edits() {
     wb.sheet_mut("Sheet1").unwrap().set("A3", "rich").unwrap();
     accept(&wb.to_bytes().unwrap(), "rich-edit.xlsx");
 }
+
+#[test]
+#[ignore = "needs desktop Excel; EXCEL_ACCEPT=1"]
+fn full_style_model_accepted() {
+    use xlsx_intact::{Border, Borders, Fill, PatternKind, Underline, VAlign};
+    let mut wb = Workbook::new();
+    let mut s = wb.sheet_mut("Sheet1").unwrap();
+    let mut rich = Style::new()
+        .bold()
+        .italic()
+        .strike()
+        .underline(Underline::Double)
+        .font_name("Arial")
+        .size(14.5)
+        .color(Color::Theme {
+            index: 4,
+            tint: -0.25,
+        })
+        .number_format("#,##0.00 \"TL\"")
+        .h_align(HAlign::CenterContinuous)
+        .v_align(VAlign::Top)
+        .wrap()
+        .locked(false);
+    rich.fill = Fill::Pattern {
+        kind: PatternKind::LightTrellis,
+        fg: Color::Indexed(10),
+        bg: Color::Rgb(Rgb(255, 255, 0)),
+    };
+    rich.borders = Borders {
+        left: Some(Border {
+            style: BorderStyle::MediumDashDotDot,
+            color: Color::Rgb(Rgb(0, 0x70, 0xC0)),
+        }),
+        bottom: Some(Border {
+            style: BorderStyle::Double,
+            color: Color::Auto,
+        }),
+        diagonal: Some(Border {
+            style: BorderStyle::Hair,
+            color: Color::Theme {
+                index: 5,
+                tint: 0.4,
+            },
+        }),
+        diagonal_up: true,
+        diagonal_down: true,
+        ..Borders::default()
+    };
+    rich.align.indent = 2;
+    rich.align.rotation = 45;
+    rich.protection.hidden = true;
+    s.set("A1", 1234.5).unwrap().set_style("A1", &rich).unwrap();
+    for (i, line) in [
+        BorderStyle::Thin,
+        BorderStyle::Dashed,
+        BorderStyle::Dotted,
+        BorderStyle::SlantDashDot,
+        BorderStyle::Thick,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = format!("B{}", i + 1);
+        let mut st = Style::new()
+            .border(line)
+            .fill(Color::Theme {
+                index: 6,
+                tint: 0.6,
+            })
+            .v_align(VAlign::Center);
+        st.align.shrink = true;
+        s.set(at.as_str(), "x")
+            .unwrap()
+            .set_style(at.as_str(), &st)
+            .unwrap();
+    }
+    s.set("C1", "dikey").unwrap();
+    let mut vertical = Style::new();
+    vertical.align.rotation = 255;
+    s.set_style("C1", &vertical).unwrap();
+    accept(&wb.to_bytes().unwrap(), "full-style.xlsx");
+}

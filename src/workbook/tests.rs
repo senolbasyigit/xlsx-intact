@@ -983,9 +983,13 @@ fn cells_precede_row_extensions() {
 #[test]
 fn derived_font_keeps_namespace() {
     let mut wb = Workbook::new();
+    // `family` is not modeled, so new fonts copy it from font 0, with the
+    // binding its prefix needs.
     let styles = crate::test_support::RICH_STYLES.replacen(
-        r#"<font><sz val="11"/>"#,
-        &format!(r#"<font xmlns:x="{MAIN_NS}"><x:sz val="11"/>"#),
+        r#"<font><sz val="11"/><name val="Calibri"/><family val="2"/>"#,
+        &format!(
+            r#"<font xmlns:x="{MAIN_NS}"><sz val="11"/><name val="Calibri"/><x:family val="2"/>"#
+        ),
         1,
     );
     wb.pkg
@@ -997,7 +1001,7 @@ fn derived_font_keeps_namespace() {
         .unwrap();
     wb.to_bytes().unwrap();
     let out = part_text(&wb, "xl/styles.xml");
-    assert_eq!(out.matches("<x:sz").count(), 2);
+    assert_eq!(out.matches("<x:family").count(), 2);
     assert_eq!(out.matches("xmlns:x=").count(), 2);
 }
 

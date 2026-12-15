@@ -365,14 +365,13 @@ impl<'a> WorksheetMut<'a> {
 
     /// Gives the cell the format `s`, keeping its value and formula.
     ///
-    /// `s` becomes the cell's whole format. A [`Style`] can express bold,
-    /// italic, an RGB font color, a solid RGB fill, a number format, a
-    /// thin/medium/thick border on all four sides, horizontal alignment and
-    /// wrapping, on the workbook's default font. Anything else the cell's
-    /// current format has (font name and size, theme colors, pattern fills,
-    /// partial or double borders, vertical alignment, indent, protection) is
-    /// not carried over, even when `s` came from [`Workbook::style`]. To copy
-    /// a format exactly, use [`set_style_id`](Self::set_style_id) with
+    /// `s` becomes the cell's whole format. Font fields left at `None`, and
+    /// an automatic font color, take the workbook's default font; other
+    /// font features of the default font (its family, for instance) carry
+    /// over. An identical existing font, fill, border or format is reused;
+    /// otherwise one is appended. A [`Fill::Other`](crate::Fill::Other)
+    /// (a gradient, say) cannot be written this way and gives no fill. To
+    /// copy a format exactly, use [`set_style_id`](Self::set_style_id) with
     /// another cell's [`Cell::style`].
     ///
     /// # Errors
