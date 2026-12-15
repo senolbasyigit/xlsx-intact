@@ -13,6 +13,7 @@ mod facts;
 mod layout;
 mod links;
 mod names;
+mod rules;
 mod sheet;
 
 pub use defined::DefinedName;
@@ -21,6 +22,10 @@ pub use layout::{
 };
 pub use links::{Comment, Link};
 pub(crate) use names::fold as fold_case;
+pub use rules::{
+    Accept, Compare, ConditionalFormat, ConditionalFormatInfo, IconSet, OnInvalid, Operand,
+    Validation,
+};
 pub use sheet::{Worksheet, WorksheetMut};
 
 use crate::model::{CellRef, SharedStrings, Style, Styles};
@@ -883,9 +888,7 @@ impl Workbook {
         for edits in &mut self.edits {
             edits.clear();
         }
-        for shell in &mut self.shells {
-            *shell = None;
-        }
+        self.shells.fill(None);
     }
 
     /// Saves to the file the workbook was opened from, replacing it

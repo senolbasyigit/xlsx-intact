@@ -132,16 +132,6 @@ impl Elem {
     pub(crate) fn all<'a>(&'a self, local: &'a str) -> impl Iterator<Item = &'a Elem> {
         self.children.iter().filter(move |c| c.local() == local)
     }
-
-    /// The text of this element and everything in it, in document order.
-    /// (Mixed content is not expected: own text comes first.)
-    pub(crate) fn deep_text(&self) -> String {
-        let mut out = self.text.clone();
-        for c in &self.children {
-            out.push_str(&c.deep_text());
-        }
-        out
-    }
 }
 
 /// `src` with the byte range `from..to` replaced.
@@ -245,14 +235,6 @@ pub(crate) fn set_attrs(
     Ok(out)
 }
 
-/// The prefix (including the colon) that `attrs` bind to one of `namespaces`.
-pub(crate) fn bound_prefix(attrs: &[(String, String)], namespaces: &[&str]) -> Option<String> {
-    attrs.iter().find_map(|(k, v)| {
-        let p = k.strip_prefix("xmlns:")?;
-        namespaces.contains(&v.as_str()).then(|| format!("{p}:"))
-    })
-}
-
 /// Whether the local name of `name` is `local`.
 pub(crate) fn is(name: &[u8], local: &str) -> bool {
     local_name(name) == local.as_bytes()
@@ -273,7 +255,7 @@ mod tests {
         assert_eq!((a.local(), a.prefix()), ("a", "x:"));
         assert_eq!(a.attr("k"), Some("1 & 2"));
         assert_eq!(a.text, "t");
-        assert_eq!(a.deep_text(), "t<z>");
+        assert_eq!(a.child("c").unwrap().text, "<z>");
         let c = a.child("c").unwrap();
         assert_eq!(&src[c.start..c.end], "<c><![CDATA[<z>]]></c>");
         assert_eq!(&src[c.open_end..c.close_start], "<![CDATA[<z>]]>");

@@ -62,8 +62,9 @@ pub use model::{
 pub use sheet::Cell;
 pub use table::{Table, TrIssue, Upsert, tr};
 pub use workbook::{
-    ColumnProperties, Comment, DefinedName, Link, Margins, Orientation, PageSetup, Paper,
-    RowProperties, SheetProtection, Workbook, Worksheet, WorksheetMut,
+    Accept, ColumnProperties, Comment, Compare, ConditionalFormat, ConditionalFormatInfo,
+    DefinedName, IconSet, Link, Margins, OnInvalid, Operand, Orientation, PageSetup, Paper,
+    RowProperties, SheetProtection, Validation, Workbook, Worksheet, WorksheetMut,
 };
 
 /// Compiles the README example as a doc-test (`no_run`: it uses files).

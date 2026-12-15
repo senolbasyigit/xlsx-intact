@@ -26,7 +26,9 @@ param(
     # silently repair damaged files; only the self-test uses it, to prove the repair-log signal works.
     [int]$CorruptLoad = 0,
     # Cells to read after opening, as 'Sheet!A1'; each is printed as "VALUE Sheet!A1=<Value2>".
-    [string[]]$ReadCells = @()
+    [string[]]$ReadCells = @(),
+    # PowerShell expression over the opened workbook ($wb); printed as "EVAL=<result>".
+    [string]$Eval = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -73,6 +75,13 @@ try {
                 $values.Add("VALUE $cell=$([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0}', $value))") | Out-Null
             } catch {
                 [void]$failures.Add("cannot read ${cell}: $($_.Exception.Message.Trim())")
+            }
+        }
+        if ($Eval) {
+            try {
+                $values.Add("EVAL=$(& ([scriptblock]::Create($Eval)))") | Out-Null
+            } catch {
+                [void]$failures.Add("cannot evaluate: $($_.Exception.Message.Trim())")
             }
         }
     } catch {

@@ -288,11 +288,9 @@ impl Shell {
         self.dirty = true;
     }
 
-    /// Keeps only the elements called `local` that `keep` accepts, after it
-    /// had the chance to change them.
-    pub(crate) fn retain(&mut self, local: &str, mut keep: impl FnMut(&mut Vec<u8>) -> bool) {
-        self.chunks
-            .retain_mut(|c| c.local != local || keep(&mut c.raw));
+    /// Removes every element called `local`.
+    pub(crate) fn remove_all(&mut self, local: &str) {
+        self.chunks.retain(|c| c.local != local);
         self.dirty = true;
     }
 

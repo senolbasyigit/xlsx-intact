@@ -603,7 +603,7 @@ fn load_vml(wb: &mut Workbook, i: usize) -> Result<SheetPart> {
 }
 
 /// The `<comment>` of the cell and its author, checked to be a note.
-fn find_comment<'a>(root: &'a Elem, at: CellRef) -> Result<Option<&'a Elem>> {
+fn find_comment(root: &Elem, at: CellRef) -> Result<Option<&Elem>> {
     let found = root.child("commentList").and_then(|l| {
         l.all("comment")
             .find(|c| c.attr("ref").and_then(|r| r.trim().parse().ok()) == Some(at))

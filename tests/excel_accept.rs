@@ -12,9 +12,26 @@ fn accept(bytes: &[u8], file: &str) {
     accept_reading(bytes, file, None);
 }
 
+/// Opens the file as [`accept`] does and checks what Excel answers to a
+/// PowerShell expression over the workbook `$wb`.
+fn accept_where(bytes: &[u8], file: &str, expr: &str, expected: &str) {
+    if let Some(got) = run(bytes, file, &["-Eval", expr], "EVAL=") {
+        assert_eq!(got, expected, "{file}");
+    }
+}
+
 /// Opens the file in Excel as [`accept`] does and, when `cell` is given
 /// (`"Sheet1!D1"`), returns its value as Excel shows it after opening.
 fn accept_reading(bytes: &[u8], file: &str, cell: Option<&str>) -> Option<String> {
+    match cell {
+        Some(c) => run(bytes, file, &["-ReadCells", c], &format!("VALUE {c}=")),
+        None => run(bytes, file, &[], "ACCEPT OK"),
+    }
+}
+
+/// Runs the script; returns the rest of the output line that starts with
+/// `prefix`.
+fn run(bytes: &[u8], file: &str, args: &[&str], prefix: &str) -> Option<String> {
     if std::env::var("EXCEL_ACCEPT").as_deref() != Ok("1") {
         eprintln!("skipped: set EXCEL_ACCEPT=1");
         return None;
@@ -26,10 +43,8 @@ fn accept_reading(bytes: &[u8], file: &str, cell: Option<&str>) -> Option<String
     let mut cmd = std::process::Command::new("powershell");
     cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script])
         .arg("-Path")
-        .arg(&path);
-    if let Some(cell) = cell {
-        cmd.arg("-ReadCells").arg(cell);
-    }
+        .arg(&path)
+        .args(args);
     let out = cmd.output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     println!("{file}: {}", stdout.trim());
@@ -39,10 +54,11 @@ fn accept_reading(bytes: &[u8], file: &str, cell: Option<&str>) -> Option<String
         "{file}: excel-accept failed: {:?}",
         out.status
     );
-    let prefix = format!("VALUE {}=", cell?);
-    stdout
+    let found = stdout
         .lines()
-        .find_map(|l| l.trim().strip_prefix(prefix.as_str()).map(str::to_owned))
+        .find_map(|l| l.trim().strip_prefix(prefix).map(str::to_owned));
+    assert!(found.is_some(), "{file}: no {prefix} in {stdout}");
+    found
 }
 
 #[test]
@@ -365,4 +381,235 @@ fn excel_accepts_upserts() {
     assert_eq!(ws.cell("C3").unwrap().value, CellValue::Number(1000.0));
     assert_eq!(ws.cell("C4").unwrap().style, ws.cell("C3").unwrap().style);
     accept(&bytes, "upsert.xlsx");
+}
+
+/// `[a, b, ...]` in PowerShell, joined with `|`.
+fn joined(exprs: &[&str]) -> String {
+    format!("@({}) -join '|'", exprs.join(", "))
+}
+
+#[test]
+#[ignore = "needs desktop Excel; EXCEL_ACCEPT=1"]
+fn excel_accepts_sheet_layout() {
+    use xlsx_intact::{Orientation, PageSetup, Paper, SheetProtection};
+    let mut wb = Workbook::new();
+    let mut page = PageSetup::default();
+    page.orientation = Some(Orientation::Landscape);
+    page.paper = Some(Paper::A4);
+    page.fit_to = Some((1, 0));
+    let mut s = wb.sheet_mut("Sheet1").unwrap();
+    s.set("A1", "Başlık")
+        .unwrap()
+        .merge("A1:C1")
+        .unwrap()
+        .set_column_width("B:D", 20.0)
+        .unwrap()
+        .set_columns_hidden("F", true)
+        .unwrap()
+        .set_row_height("2:3", 30.0)
+        .unwrap()
+        .set_rows_hidden("5", true)
+        .unwrap()
+        .freeze("B2")
+        .unwrap()
+        .set_gridlines(false)
+        .unwrap()
+        .set_zoom(120)
+        .unwrap()
+        .set_tab_color(Color::Rgb(Rgb(255, 0, 0)))
+        .unwrap()
+        .set_page_setup(&page)
+        .unwrap()
+        .set_print_area("A1:D20")
+        .unwrap()
+        .repeat_rows_and_columns("1", "A")
+        .unwrap()
+        .protect(&SheetProtection::default(), Some("gizli"))
+        .unwrap();
+    wb.define_name("KdvOranı", "0.2").unwrap();
+    wb.sheet_mut("Sheet1")
+        .unwrap()
+        .set_formula("A7", "100*KdvOranı")
+        .unwrap();
+    accept_where(
+        &wb.to_bytes().unwrap(),
+        "layout.xlsx",
+        &joined(&[
+            "$wb.Worksheets.Item(1).Range('A1').MergeArea.Address($false,$false)",
+            "[int]$wb.Worksheets.Item(1).Columns.Item(3).ColumnWidth",
+            "$wb.Worksheets.Item(1).Columns.Item(6).Hidden",
+            "$wb.Worksheets.Item(1).Rows.Item(3).RowHeight",
+            "$wb.Worksheets.Item(1).Rows.Item(5).Hidden",
+            "$wb.Windows.Item(1).FreezePanes",
+            "$wb.Windows.Item(1).SplitRow",
+            "$wb.Windows.Item(1).Zoom",
+            "$wb.Windows.Item(1).DisplayGridlines",
+            "$wb.Worksheets.Item(1).Tab.Color",
+            "$wb.Worksheets.Item(1).PageSetup.Orientation",
+            "$wb.Worksheets.Item(1).PageSetup.PrintArea",
+            "$wb.Worksheets.Item(1).PageSetup.PrintTitleRows",
+            "$wb.Worksheets.Item(1).PageSetup.PrintTitleColumns",
+            "$wb.Worksheets.Item(1).ProtectContents",
+            "$wb.Worksheets.Item(1).Range('A7').Value2",
+            "$($wb.Worksheets.Item(1).Unprotect('gizli'); $wb.Worksheets.Item(1).ProtectContents)",
+        ]),
+        "A1:C1|20|True|30|True|True|1|120|False|255|2|$A$1:$D$20|$1:$1|$A:$A|True|20|False",
+    );
+}
+
+#[test]
+#[ignore = "needs desktop Excel; EXCEL_ACCEPT=1"]
+fn excel_accepts_links_and_comments() {
+    use xlsx_intact::{Comment, Link};
+    let mut wb = Workbook::new();
+    wb.add_sheet("Ali'nin").unwrap();
+    for name in ["Sheet1", "Ali'nin"] {
+        wb.sheet_mut(name)
+            .unwrap()
+            .set("A1", "site")
+            .unwrap()
+            .set_hyperlink("A1", "https://example.com/a b?x=1&y=2#son")
+            .unwrap()
+            .set_hyperlink("A2", Link::to_cell("Ali'nin", "C3").tooltip("git"))
+            .unwrap()
+            .set_comment("B2", Comment::new("Kontrol <et>\nikinci").by("Şenol"))
+            .unwrap()
+            .set_comment("XFD1048576", "son")
+            .unwrap();
+    }
+    let checks = joined(&[
+        "$wb.Worksheets.Item(1).Hyperlinks.Count",
+        "$wb.Worksheets.Item(1).Hyperlinks.Item(1).SubAddress",
+        "$wb.Worksheets.Item(1).Range('A2').Hyperlinks.Item(1).SubAddress",
+        "$wb.Worksheets.Item(2).Comments.Count",
+        "$wb.Worksheets.Item(2).Range('B2').Comment.Text().Replace([string][char]10, '/')",
+        "$wb.Worksheets.Item(2).Range('B2').Comment.Author",
+        "$wb.Worksheets.Item(2).Range('B2').Comment.Visible",
+    ]);
+    let expected = "2|son|'Ali''nin'!C3|2|Kontrol <et>/ikinci|Şenol|False";
+    accept_where(&wb.to_bytes().unwrap(), "links.xlsx", &checks, expected);
+
+    // A drawing that Excel wrote, with a box added, replaced and removed.
+    let mut wb = Workbook::open(fixture("rich.xlsx")).unwrap();
+    wb.sheet_mut("Sheet1")
+        .unwrap()
+        .set_comment("B1", "yeni")
+        .unwrap()
+        .set_comment("C5", "ek")
+        .unwrap();
+    let both = joined(&[
+        "$wb.Worksheets.Item(1).Comments.Count",
+        "$wb.Worksheets.Item(1).Range('B1').Comment.Text()",
+        "$wb.Worksheets.Item(1).Range('C5').Comment.Text()",
+    ]);
+    let bytes = wb.to_bytes().unwrap();
+    accept_where(&bytes, "comment-edit.xlsx", &both, "2|yeni|ek");
+    let mut wb = Workbook::from_bytes(bytes).unwrap();
+    let mut s = wb.sheet_mut("Sheet1").unwrap();
+    s.remove_comment("B1")
+        .unwrap()
+        .remove_comment("C5")
+        .unwrap();
+    let none = "$wb.Worksheets.Item(1).Comments.Count";
+    accept_where(&wb.to_bytes().unwrap(), "comment-none.xlsx", none, "0");
+}
+
+#[test]
+#[ignore = "needs desktop Excel; EXCEL_ACCEPT=1"]
+fn excel_accepts_validations() {
+    use xlsx_intact::{Accept, Compare, Operand, Validation};
+    let mut wb = Workbook::new();
+    let rules = [
+        Validation::list(["Evet", "Hayır & \"belki\""]).prompt("Seç", "Birini seçin"),
+        Validation::list_from("$H$1:$H$9").required(),
+        Validation::whole(Compare::between(1, 31)).error("Gün", "1 ile 31 arası"),
+        Validation::decimal(Compare::NotBetween(0.5.into(), 1.5.into())).warn(),
+        Validation::date(Compare::at_least(46371.0)),
+        Validation::text_length(Compare::equal(11)),
+        Validation::formula("ISNUMBER(A7)"),
+        Validation::new(Accept::Time(Compare::less(Operand::formula("$B$1")))),
+        Validation::new(Accept::Any).prompt("", "not"),
+    ];
+    let mut s = wb.sheet_mut("Sheet1").unwrap();
+    for (i, v) in rules.iter().enumerate() {
+        let at = format!("A{0}:B{0}", i + 1);
+        s.add_validation(at.as_str(), v).unwrap();
+    }
+    accept_where(
+        &wb.to_bytes().unwrap(),
+        "validations.xlsx",
+        &joined(&[
+            "(@(1..9 | ForEach-Object { $wb.Worksheets.Item(1).Range(\"B$_\").Validation.Type }) -join ',')",
+            "$wb.Worksheets.Item(1).Range('A1').Validation.InputTitle",
+            "$wb.Worksheets.Item(1).Range('A3').Validation.ErrorMessage",
+            "$wb.Worksheets.Item(1).Range('A3').Validation.Formula2",
+            "$wb.Worksheets.Item(1).Range('A4').Validation.AlertStyle",
+            "$wb.Worksheets.Item(1).Range('A2').Validation.IgnoreBlank",
+        ]),
+        "3,3,1,2,4,6,7,5,0|Seç|1 ile 31 arası|31|2|False",
+    );
+}
+
+#[test]
+#[ignore = "needs desktop Excel; EXCEL_ACCEPT=1"]
+fn excel_accepts_conditional_formats() {
+    use xlsx_intact::{Compare, ConditionalFormat as Cf, IconSet};
+    let red = Style::new()
+        .bold()
+        .color(Color::Rgb(Rgb(156, 0, 6)))
+        .number_format("0.000")
+        .border(BorderStyle::Thin)
+        .fill(Color::Rgb(Rgb(255, 199, 206)));
+    let (a, b) = (
+        Color::Rgb(Rgb(248, 105, 107)),
+        Color::Rgb(Rgb(99, 190, 123)),
+    );
+    for file in ["new", "styled.xlsx"] {
+        let mut wb = match file {
+            "new" => Workbook::new(),
+            f => Workbook::open(fixture(f)).unwrap(),
+        };
+        let mut s = wb.sheet_mut("Sheet1").unwrap();
+        for r in 0..10u32 {
+            s.set((r, 7), f64::from(r)).unwrap();
+        }
+        for cf in [
+            Cf::cell(Compare::greater(7), &red).stop_if_true(),
+            Cf::cell(Compare::between(1, 2), &red),
+            Cf::formula("$H1=5", &red),
+            Cf::contains("a\"b", &red),
+            Cf::blank(&red),
+            Cf::not_blank(&Style::new().italic()),
+            Cf::duplicate(&red),
+            Cf::unique(&red),
+            Cf::top(3, &red),
+            Cf::bottom_percent(10, &red),
+            Cf::above_average(&red),
+            Cf::below_average(&red),
+            Cf::color_scale(a, b),
+            Cf::color_scale3(a, Color::Rgb(Rgb(255, 235, 132)), b),
+            Cf::data_bar(b),
+            Cf::icons(IconSet::Arrows3),
+            Cf::icons(IconSet::TrafficLights3),
+            Cf::icons(IconSet::Symbols3),
+            Cf::icons(IconSet::Flags3),
+            Cf::icons(IconSet::Arrows4),
+            Cf::icons(IconSet::Arrows5),
+            Cf::icons(IconSet::Rating5),
+        ] {
+            s.add_conditional_format("H1:H10", &cf).unwrap();
+        }
+        accept_where(
+            &wb.to_bytes().unwrap(),
+            &format!("cf-{}.xlsx", file.trim_end_matches(".xlsx")),
+            &joined(&[
+                "$wb.Worksheets.Item(1).Range('H1').FormatConditions.Count",
+                "$wb.Worksheets.Item(1).Range('H9').DisplayFormat.Interior.Color",
+                "$wb.Worksheets.Item(1).Range('H9').DisplayFormat.Font.Bold",
+                "$wb.Worksheets.Item(1).Range('H9').DisplayFormat.Font.Italic",
+            ]),
+            // 255 + 199 * 256 + 206 * 65536; the first rule stops the rest.
+            "22|13551615|True|False",
+        );
+    }
 }

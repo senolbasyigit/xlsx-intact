@@ -711,6 +711,8 @@ const FONTS: usize = 1;
 const FILLS: usize = 2;
 const BORDERS: usize = 3;
 const XFS: usize = 4;
+/// Differential formats: what conditional formatting lays over a cell.
+const DXFS: (&str, &str, usize) = ("dxfs", "dxf", 7);
 
 /// Levels of the element tree kept: styleSheet > section > item > child >
 /// grandchild (`fill > patternFill > fgColor`). Deeper content is only
@@ -1454,6 +1456,9 @@ pub(crate) struct Styles {
     prefix: String,
     has_cell_style_xfs: bool,
     sections: [Section; 5],
+    dxfs: Section,
+    /// Differential formats added here, by their XML.
+    dxf_ids: HashMap<String, u32>,
     num_fmts: Vec<(u32, String)>,
     xfs: Vec<Xf>,
     /// The `<xf>` element of each cell format as written (or to be written).
@@ -1528,6 +1533,8 @@ impl Styles {
             prefix,
             has_cell_style_xfs: false,
             sections: Default::default(),
+            dxfs: Section::default(),
+            dxf_ids: HashMap::new(),
             num_fmts: Vec::new(),
             xfs: Vec::new(),
             xf_raw: Vec::new(),
@@ -1575,6 +1582,14 @@ impl Styles {
                 XFS => s.read_xfs(&items),
                 _ => {}
             }
+        }
+        if let Some(at) = children.iter().position(|c| c.local() == DXFS.0) {
+            let mut node = children.remove(at);
+            let items = std::mem::take(&mut node.children);
+            let count = items.iter().filter(|c| c.local() == DXFS.1).count();
+            s.dxfs.items =
+                u32::try_from(count).map_err(|_| Error::corrupt("too many <dxf> elements"))?;
+            s.dxfs.loc = Some(node);
         }
         s.seed_missing();
         Ok(s)
@@ -2166,6 +2181,91 @@ impl Styles {
         id
     }
 
+    /// The differential format that lays `style` over a cell: font effects
+    /// and color, number format, fill and the four borders. Excel takes
+    /// neither a typeface, a size nor an alignment there, so those are left
+    /// out.
+    pub(crate) fn add_dxf(&mut self, style: &Style) -> u32 {
+        let num_fmt = style.number_format.as_deref().map(|code| {
+            // Custom formats have to be declared; a dxf repeats the code.
+            (self.num_fmt_id(Some(code)), code)
+        });
+        let p = &self.prefix;
+        let mut xml = format!("<{p}dxf>");
+        let f = &style.font;
+        let mut font = String::new();
+        for (on, name) in [(f.bold, "b"), (f.italic, "i"), (f.strike, "strike")] {
+            if on {
+                font.push_str(&format!("<{p}{name}/>"));
+            }
+        }
+        if let Some(u) = f.underline {
+            font.push_str(&format!(r#"<{p}u val="{}"/>"#, u.as_str()));
+        }
+        if f.color != Color::Auto {
+            font.push_str(&color_xml(p, "color", f.color));
+        }
+        if !font.is_empty() {
+            xml.push_str(&format!("<{p}font>{font}</{p}font>"));
+        }
+        if let Some((id, code)) = num_fmt {
+            xml.push_str(&format!(
+                r#"<{p}numFmt numFmtId="{id}" formatCode="{}"/>"#,
+                escape_attr(code)
+            ));
+        }
+        match style.fill {
+            Fill::None | Fill::Other => {}
+            // In a differential format the background is the solid color.
+            Fill::Solid(c) => xml.push_str(&format!(
+                "<{p}fill><{p}patternFill>{}</{p}patternFill></{p}fill>",
+                color_xml(p, "bgColor", c)
+            )),
+            Fill::Pattern { kind, fg, bg } => {
+                xml.push_str(&format!(
+                    r#"<{p}fill><{p}patternFill patternType="{}">"#,
+                    kind.as_str()
+                ));
+                for (name, c) in [("fgColor", fg), ("bgColor", bg)] {
+                    if c != Color::Auto {
+                        xml.push_str(&color_xml(p, name, c));
+                    }
+                }
+                xml.push_str(&format!("</{p}patternFill></{p}fill>"));
+            }
+        }
+        let b = &style.borders;
+        let sides = [
+            ("left", b.left),
+            ("right", b.right),
+            ("top", b.top),
+            ("bottom", b.bottom),
+        ];
+        if sides.iter().any(|(_, line)| line.is_some()) {
+            xml.push_str(&format!("<{p}border>"));
+            for (side, line) in sides {
+                if let Some(Border { style, color }) = line {
+                    xml.push_str(&format!(
+                        r#"<{p}{side} style="{}">{}</{p}{side}>"#,
+                        style.as_str(),
+                        color_xml(p, "color", color)
+                    ));
+                }
+            }
+            xml.push_str(&format!("</{p}border>"));
+        }
+        xml.push_str(&format!("</{p}dxf>"));
+        if let Some(&id) = self.dxf_ids.get(&xml) {
+            return id;
+        }
+        let id = self.dxfs.items;
+        self.dxfs.items = id.saturating_add(1);
+        self.dxfs.new_xml.extend_from_slice(xml.as_bytes());
+        self.dxf_ids.insert(xml, id);
+        self.dirty = true;
+        id
+    }
+
     /// Number of cell formats (`cellXfs`), existing and added.
     pub(crate) fn cell_format_count(&self) -> usize {
         self.xfs.len()
@@ -2187,7 +2287,8 @@ impl Styles {
         // (start, end, schema order, replacement); an insertion has start == end.
         let mut edits: Vec<(usize, usize, usize, Vec<u8>)> = Vec::new();
         let mut missing: Vec<(usize, Vec<u8>)> = Vec::new();
-        for (sec, &(name, _, order)) in self.sections.iter().zip(&SECTIONS) {
+        let sections = self.sections.iter().zip(&SECTIONS);
+        for (sec, &(name, _, order)) in sections.chain([(&self.dxfs, &DXFS)]) {
             if sec.new_xml.is_empty() {
                 continue;
             }
