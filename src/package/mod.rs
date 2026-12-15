@@ -198,8 +198,12 @@ const TEMP_ATTEMPTS: u32 = 100;
 
 /// Writes `bytes` to a new temp file in `dir` and syncs it. Names that
 /// exist already are skipped, never opened; only a file this call created
-/// is removed when writing it fails.
-fn write_temp(dir: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+/// is removed when writing it fails. On Unix the temp file is created with
+/// the permission bits of `like` when that file exists, so replacing a
+/// private file never makes it readable by others, not even briefly.
+fn write_temp(dir: &Path, bytes: &[u8], like: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(not(unix))]
+    let _ = like;
     let mut last = None;
     for _ in 0..TEMP_ATTEMPTS {
         let tmp = dir.join(format!(
@@ -207,11 +211,19 @@ fn write_temp(dir: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
             std::process::id(),
             TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-        {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        let mode = std::fs::metadata(like).ok().map(|m| {
+            use std::os::unix::fs::PermissionsExt;
+            m.permissions().mode() & 0o777
+        });
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        let mut file = match options.open(&tmp) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 last = Some(e);
@@ -219,7 +231,20 @@ fn write_temp(dir: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
             }
             Err(e) => return Err(e),
         };
-        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        // The umask may have cleared bits the original had; set them exactly.
+        #[cfg(unix)]
+        let fixed = match mode {
+            Some(mode) => {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(mode))
+            }
+            None => Ok(()),
+        };
+        #[cfg(not(unix))]
+        let fixed: std::io::Result<()> = Ok(());
+        let written = fixed
+            .and_then(|()| file.write_all(bytes))
+            .and_then(|()| file.sync_all());
         drop(file);
         return match written {
             Ok(()) => Ok(tmp),
@@ -587,7 +612,7 @@ impl Package {
             Some(d) if !d.as_os_str().is_empty() => d,
             _ => Path::new("."),
         };
-        let tmp = write_temp(dir, &bytes).map_err(|e| io_error(e, path, false))?;
+        let tmp = write_temp(dir, &bytes, path).map_err(|e| io_error(e, path, false))?;
         std::fs::rename(&tmp, path).map_err(|e| {
             // The temp file is ours: we created it.
             let _ = std::fs::remove_file(&tmp);
