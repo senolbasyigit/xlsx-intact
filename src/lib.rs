@@ -63,10 +63,10 @@ pub use sheet::Cell;
 pub use table::{CellField, ExcelDate, Row, RowCells, RowColumn, Table, TrIssue, Upsert, tr};
 pub use workbook::{
     Accept, Anchor, ColumnProperties, Comment, Compare, ConditionalFormat, ConditionalFormatInfo,
-    DefinedName, DrawingInfo, ExcelTable, ExcelTableColumn, FilterState, IconSet, Link, Margins,
-    OnInvalid, Operand, Orientation, PageSetup, Paper, RowProperties, Shape, ShapeKind,
-    SheetProtection, TableOptions, TableStyle, ThemePalette, Validation, Workbook, Worksheet,
-    WorksheetMut,
+    DefinedName, DrawingInfo, EmptyCells, ExcelTable, ExcelTableColumn, FilterState, IconSet, Link,
+    Margins, OnInvalid, Operand, Orientation, PageSetup, Paper, RowProperties, Shape, ShapeKind,
+    SheetProtection, SparklineGroup, SparklineInfo, SparklineKind, TableOptions, TableStyle,
+    ThemePalette, Validation, Workbook, Worksheet, WorksheetMut,
 };
 
 /// Implements [`trait@Row`] for a struct with named fields; the attributes are

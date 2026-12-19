@@ -804,3 +804,36 @@ fn excel_accepts_pictures_shapes_and_forms() {
         );
     }
 }
+
+#[test]
+#[ignore = "needs desktop Excel; EXCEL_ACCEPT=1"]
+fn excel_accepts_sparklines() {
+    use xlsx_intact::{EmptyCells, SparklineGroup, SparklineKind::*};
+    let mut w = Workbook::new();
+    let mut s = w.add_sheet("O'Brien").unwrap();
+    for i in 0..4u32 {
+        s.set((i, 0u16), 2)
+            .unwrap()
+            .set((i, 1u16), -1)
+            .unwrap()
+            .set((i, 3u16), 4)
+            .unwrap();
+    }
+    let mut g = SparklineGroup::new(Line);
+    g.empty = EmptyCells::Span;
+    g.markers = true;
+    g.add("E1", "A1:D1").unwrap().add("E2", "A2:D2").unwrap();
+    s.add_sparkline_group(&g)
+        .unwrap()
+        .add_sparkline("E3", "A3:D3", Column)
+        .unwrap()
+        .add_sparkline("E4", "A4:D4", WinLoss)
+        .unwrap();
+    assert_eq!(w.sheet("O'Brien").unwrap().sparklines().unwrap().len(), 4);
+    accept_where(
+        &w.to_bytes().unwrap(),
+        "sparks.xlsx",
+        "$s=$wb.Worksheets.Item(2); @($s.Range('E1:E4').SparklineGroups.Count,$s.Range('E1').SparklineGroups.Item(1).Type,$s.Range('E3').SparklineGroups.Item(1).Type,$s.Range('E4').SparklineGroups.Item(1).Type) -join '|'",
+        "3|1|2|3",
+    );
+}

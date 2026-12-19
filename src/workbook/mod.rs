@@ -21,6 +21,8 @@ pub use list_objects::{ExcelTable, ExcelTableColumn, FilterState, TableOptions, 
 mod rows;
 mod rules;
 mod sheet;
+mod sparkline;
+pub use sparkline::{EmptyCells, SparklineGroup, SparklineInfo, SparklineKind};
 mod theme;
 pub use theme::ThemePalette;
 
