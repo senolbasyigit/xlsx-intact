@@ -186,6 +186,12 @@ fn table_timings() -> Result<()> {
             s.append_table_row("Sales", &[("No", (-i).into())])?;
         }
         let hundred = now.elapsed();
+        let values = (1..=100i64)
+            .map(|i| [CellValue::from(i + 200000)])
+            .collect::<Vec<_>>();
+        let now = Instant::now();
+        s.append_table_rows("Sales", &["No"], &values)?;
+        println!("batch {:?}", now.elapsed());
         let now = Instant::now();
         assert!(
             !s.upsert_table_by("Sales", "No", i64::from(size), &[("Cost", 20.into())])?
@@ -199,5 +205,37 @@ fn table_timings() -> Result<()> {
             now.elapsed()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn batch_append_is_atomic() -> Result<()> {
+    let mut wb = Workbook::open(fixture("table-basic.xlsx"))?;
+    let mut s = wb.sheet_mut(S)?;
+    let data = [
+        [104.into(), 2.into()],
+        [105.into(), 3.into()],
+        [106.into(), 4.into()],
+    ];
+    s.set_formula("B7", "1+1")?;
+    assert!(s.append_table_rows(T, &["No", "Tutar"], &data).is_err());
+    assert_eq!(s.cell("A5")?.value, CellValue::Empty);
+    s.clear("B7")?;
+    let mut broken = data.clone();
+    broken[2][1] = f64::INFINITY.into();
+    assert!(s.append_table_rows(T, &["No", "Tutar"], &broken).is_err());
+    assert_eq!(s.cell("A5")?.value, CellValue::Empty);
+    assert_eq!(s.append_table_rows(T, &["No", "Tutar"], &data)?, (4, 6));
+    let w = Workbook::from_bytes(wb.to_bytes()?)?;
+    assert_eq!(w.sheet(S)?.cell("C7")?.value, 4.into());
+    assert_eq!(
+        w.sheet(S)?
+            .excel_table(T)?
+            .filter_range()
+            .unwrap()
+            .1
+            .to_string(),
+        "C7"
+    );
     Ok(())
 }

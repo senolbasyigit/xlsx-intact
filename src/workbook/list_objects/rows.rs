@@ -391,17 +391,135 @@ impl WorksheetMut<'_> {
     ) -> Result<Upsert> {
         let ws = Worksheet::new(self.wb, self.i)?;
         let table = ws.excel_table(name)?;
+        let plan = table.plan(&ws, fields, key).map_err(|e| {
+            e.context(format!("table '{name:.64}'"))
+                .context(sheet_context(self.name()))
+        })?;
+        self.commit_table_plan(table, plan)
+    }
+    /// Append many rows to a simple table in one atomic operation.
+    /// Each row supplies values in the same order as `columns`.
+    /// Returns the first and last inserted worksheet rows (zero-based).
+    /// For totals, calculated columns or active filters use `append_table_row`.
+    pub fn append_table_rows(
+        &mut self,
+        name: &str,
+        columns: &[&str],
+        rows: &[impl AsRef<[CellValue]>],
+    ) -> Result<(u32, u32)> {
+        let first = rows
+            .first()
+            .ok_or_else(|| Error::invalid_input("no data rows"))?;
+        let ws = Worksheet::new(self.wb, self.i)?;
+        let t = ws.excel_table(name)?;
+        if t.totals != 0
+            || t.columns.iter().any(|c| c.formula.is_some())
+            || !matches!(t.state, FilterState::Off | FilterState::Buttons)
+        {
+            return Err(Error::unsupported(
+                "use single row append for complex tables",
+            ));
+        }
+        let (a, b) = t.range;
+        let count = u32::try_from(rows.len()).map_err(|_| Error::invalid_input("too many rows"))?;
+        let end = CellRef::new(
+            b.row
+                .checked_add(count)
+                .ok_or_else(|| Error::invalid_input("too many rows"))?,
+            b.col,
+        )?;
+        let indices = columns
+            .iter()
+            .map(|k| t.col(k))
+            .collect::<Result<Vec<_>>>()?;
+        if rows.iter().any(|r| {
+            r.as_ref().len() != columns.len() || r.as_ref().iter().all(|v| *v == CellValue::Empty)
+        }) {
+            return Err(Error::invalid_input("empty row or wrong field count"));
+        }
+        let fields = columns
+            .iter()
+            .copied()
+            .zip(first.as_ref().iter().cloned())
+            .collect::<Vec<_>>();
+        let mut plan = t.plan(&ws, &fields, None)?;
+        if count > 1 {
+            check_space(self.wb, self.i, (a, end), Some(&t.part))?;
+            let mut explicit = BTreeMap::new();
+            let mut budget = crate::limits::Budget::new(&self.wb.limits);
+            for item in ws.table_cells() {
+                let cell = item?;
+                let p = cell.0.at;
+                if (b.row + 2..=end.row).contains(&p.row) && (a.col..=b.col).contains(&p.col) {
+                    if occupied(&cell) {
+                        return Err(Error::unsupported("table extension would overwrite data")
+                            .context(format!("cell {p}")));
+                    }
+                    if cell.0.style != 0 {
+                        budget.take(32)?;
+                        explicit.insert(p, cell.0.style);
+                    }
+                }
+            }
+            let mut styles = BTreeMap::new();
+            for (p, edit) in &plan.writes {
+                if let CellEdit::Set {
+                    style: Some(xf), ..
+                } = edit
+                    && *xf != 0
+                {
+                    styles.insert(p.col, *xf);
+                }
+            }
+            for (j, r) in rows.iter().enumerate().skip(1) {
+                let row = b.row + 1 + j as u32;
+                for (&col, value) in indices.iter().zip(r.as_ref()) {
+                    let at = CellRef { row, col };
+                    let style = explicit.get(&at).or_else(|| styles.get(&col)).copied();
+                    budget.take(std::mem::size_of::<CellEdit>())?;
+                    if let CellValue::Text(s) = value {
+                        budget.take(s.len())?
+                    }
+                    plan.writes.insert(
+                        at,
+                        CellEdit::Set {
+                            value: value.clone(),
+                            style,
+                        },
+                    );
+                }
+                for (&col, &xf) in &styles {
+                    let at = CellRef { row, col };
+                    if !explicit.contains_key(&at) && !indices.contains(&col) {
+                        budget.take(std::mem::size_of::<CellEdit>())?;
+                        plan.writes.insert(at, CellEdit::Style(xf));
+                    }
+                }
+            }
+            let lim = &self.wb.limits;
+            let mut data = self.wb.current_part(&t.part)?.into_owned();
+            let root = Elem::parse(&data, lim)?;
+            let attrs = [("ref", Some(range_text((a, end))))];
+            if let Some(f) = root.child("autoFilter") {
+                data = set_attrs(&data, f.start, &attrs, lim)?;
+            }
+            data = set_attrs(&data, root.start, &attrs, lim)?;
+            self.wb.check_part_size(&t.part, data.len())?;
+            plan.extension = Some(((a, end), data));
+        }
+        self.commit_table_plan(t, plan)?;
+        Ok((b.row + 1, end.row))
+    }
+
+    fn commit_table_plan(&mut self, table: ExcelTable, plan: RowPlan) -> Result<Upsert> {
         let RowPlan {
             row,
             mut writes,
             extension,
             hide,
-        } = table.plan(&ws, fields, key).map_err(|e| {
-            e.context(format!("table '{name:.64}'"))
-                .context(sheet_context(self.name()))
-        })?;
+        } = plan;
         if let Some(((_, b), _)) = &extension {
-            let start = CellRef::new(b.row, table.range.0.col)?;
+            let start = CellRef::new(table.range.1.row + 1, table.range.0.col)?;
             if let Some(why) = self.wb.facts(self.i)?.merge_refused((start, *b)) {
                 return Err(Error::unsupported(why));
             }
@@ -417,6 +535,7 @@ impl WorksheetMut<'_> {
                     self.check_set(at, &CellValue::Number(0.))?;
                     *style
                 }
+                CellEdit::Style(xf) => Some(*xf),
                 _ => return Err(Error::corrupt("invalid table edit")),
             };
             if let Some(xf) = style {
