@@ -9,6 +9,7 @@ use std::{
 #[derive(Default)]
 pub(super) struct Pending {
     pub(super) tables: BTreeMap<(usize, u32), (crate::CellRef, crate::CellRef)>,
+    pub(super) theme: Option<(String, Option<String>)>,
     parts: BTreeMap<String, (Vec<u8>, &'static str)>,
 }
 impl Pending {

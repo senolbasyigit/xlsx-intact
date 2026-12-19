@@ -21,7 +21,7 @@ const INDEXED: [u32; 64] = [
 
 /// The Office theme of Excel 2013 to 2021, in style-sheet index order,
 /// used when a workbook has no theme part.
-const OFFICE_THEME: [u32; 12] = [
+pub(crate) const OFFICE_THEME: [u32; 12] = [
     0xFFFFFF, 0x000000, 0xE7E6E6, 0x44546A, 0x4472C4, 0xED7D31, 0xA5A5A5, 0xFFC000, 0x5B9BD5,
     0x70AD47, 0x0563C1, 0x954F72,
 ];
@@ -29,7 +29,7 @@ const OFFICE_THEME: [u32; 12] = [
 /// Theme scheme slots in style-sheet index order: `theme="0"` is `lt1`
 /// and `theme="1"` is `dk1` (and likewise for 2 and 3), the reverse of
 /// their order in the theme part.
-const SLOTS: [&str; 12] = [
+pub(crate) const SLOTS: [&str; 12] = [
     "lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6",
     "hlink", "folHlink",
 ];

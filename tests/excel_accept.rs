@@ -726,3 +726,32 @@ fn excel_accepts_table_calculations() {
         );
     }
 }
+
+#[test]
+#[ignore = "needs desktop Excel; EXCEL_ACCEPT=1"]
+fn excel_accepts_theme_updates() {
+    use xlsx_intact::{Color, Rgb, Style};
+    for (mut w, name) in [
+        (Workbook::new(), "palette.xlsx"),
+        (
+            Workbook::open(fixture("chart.xlsx")).unwrap(),
+            "recolored.xlsx",
+        ),
+    ] {
+        w.set_theme_color(4, Rgb(1, 2, 3)).unwrap();
+        let mut s = w.sheet_mut("Sheet1").unwrap();
+        s.set("L1", "theme")
+            .unwrap()
+            .set_style(
+                "L1",
+                &Style::new().fill(Color::Theme { index: 4, tint: 0. }),
+            )
+            .unwrap();
+        accept_where(
+            &w.to_bytes().unwrap(),
+            name,
+            "$wb.Worksheets.Item(1).Range('L1').Interior.Color",
+            "197121",
+        );
+    }
+}

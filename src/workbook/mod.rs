@@ -19,6 +19,8 @@ pub use list_objects::{ExcelTable, ExcelTableColumn, FilterState, TableOptions, 
 mod rows;
 mod rules;
 mod sheet;
+mod theme;
+pub use theme::ThemePalette;
 
 pub use defined::DefinedName;
 pub use layout::{
@@ -407,13 +409,17 @@ impl Workbook {
     ///
     /// Excel's tint rounding is not documented: a tinted color can differ
     /// from what Excel shows by up to 2 per channel. A custom indexed
-    /// palette (`<colors>` in the style sheet) is not applied. The theme is
-    /// only read, never written.
+    /// palette (`<colors>` in the style sheet) is not applied. Pending palette changes are visible immediately.
     #[must_use]
     pub fn resolve_color(&self, c: crate::Color) -> Option<crate::Rgb> {
         let theme = self.theme.get_or_init(|| {
-            let part = self.theme_part.as_deref()?;
-            let xml = self.pkg.part(self.pkg.stored_name(part)?).ok()??;
+            let part = self
+                .pending
+                .theme
+                .as_ref()
+                .map(|(p, _)| p.as_str())
+                .or(self.theme_part.as_deref())?;
+            let xml = self.current_part(part).ok()?;
             crate::model::color::theme_colors(&xml, &self.limits).ok()
         });
         if self.theme_part.is_some() && theme.is_none() {
@@ -798,7 +804,9 @@ impl Workbook {
                 pkg.set_part(&self.book_part, patched, None)?;
             }
         }
+        let theme_part = self.save_theme(&mut pkg)?;
         let result = write(&pkg)?;
+        self.theme_part = theme_part;
         self.pending = pending::Pending::default();
         self.pkg = pkg;
         self.sst_part = sst_part;
@@ -900,6 +908,7 @@ impl Workbook {
             edits.clear();
         }
         self.shells.fill(None);
+        self.theme.take();
         self.pending = pending::Pending::default();
     }
 

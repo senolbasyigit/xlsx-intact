@@ -65,7 +65,7 @@ pub use workbook::{
     Accept, ColumnProperties, Comment, Compare, ConditionalFormat, ConditionalFormatInfo,
     DefinedName, ExcelTable, ExcelTableColumn, FilterState, IconSet, Link, Margins, OnInvalid,
     Operand, Orientation, PageSetup, Paper, RowProperties, SheetProtection, TableOptions,
-    TableStyle, Validation, Workbook, Worksheet, WorksheetMut,
+    TableStyle, ThemePalette, Validation, Workbook, Worksheet, WorksheetMut,
 };
 
 /// Implements [`trait@Row`] for a struct with named fields; the attributes are
