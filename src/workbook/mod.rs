@@ -12,7 +12,10 @@ mod defined;
 mod facts;
 mod layout;
 mod links;
+mod list_objects;
 mod names;
+mod pending;
+pub use list_objects::{ExcelTable, ExcelTableColumn, FilterState, TableOptions, TableStyle};
 mod rows;
 mod rules;
 mod sheet;
@@ -125,6 +128,7 @@ struct SheetInfo {
 /// the file's contents.
 pub struct Workbook {
     pkg: Package,
+    pending: pending::Pending,
     limits: Limits,
     path: Option<PathBuf>,
     /// Name of the workbook part, usually `xl/workbook.xml`.
@@ -331,6 +335,7 @@ impl Workbook {
             shells: sheets.iter().map(|_| None).collect(),
             facts: sheets.iter().map(|_| None).collect(),
             pkg,
+            pending: pending::Pending::default(),
             limits,
             path,
             book_part,
@@ -745,10 +750,14 @@ impl Workbook {
             .enumerate()
             .filter_map(|(i, _)| self.is_edited(i).then_some(i))
             .collect();
-        if dirty.is_empty() && !self.styles.get().is_some_and(Styles::is_dirty) {
+        if dirty.is_empty()
+            && self.pending.is_empty()
+            && !self.styles.get().is_some_and(Styles::is_dirty)
+        {
             return write(&self.pkg);
         }
         let mut pkg = self.pkg.clone();
+        self.pending.apply(&mut pkg)?;
         let mut sst_part = self.sst_part.clone();
         let mut styles_part = self.styles_part.clone();
         let mut staged_sst = None;
@@ -790,6 +799,7 @@ impl Workbook {
             }
         }
         let result = write(&pkg)?;
+        self.pending = pending::Pending::default();
         self.pkg = pkg;
         self.sst_part = sst_part;
         self.styles_part = styles_part;
@@ -890,6 +900,7 @@ impl Workbook {
             edits.clear();
         }
         self.shells.fill(None);
+        self.pending = pending::Pending::default();
     }
 
     /// Saves to the file the workbook was opened from, replacing it

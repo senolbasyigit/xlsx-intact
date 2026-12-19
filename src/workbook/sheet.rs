@@ -292,6 +292,14 @@ impl<'a> WorksheetMut<'a> {
     /// table's header row.
     fn check_content_edit(&mut self, at: CellRef) -> Result<()> {
         let i = self.i;
+        if self.wb.pending.tables.iter().any(|((sheet, _), (a, b))| {
+            *sheet == i && a.row == at.row && (a.col..=b.col).contains(&at.col)
+        }) {
+            return Err(self.cell_error(
+                at,
+                Error::unsupported("editing a table header cell is not supported yet"),
+            ));
+        }
         let refused = self.wb.facts(i)?.content_edit_refused(at);
         match refused {
             Some(why) => Err(self.cell_error(at, Error::unsupported(why))),
@@ -489,7 +497,7 @@ impl<'a> WorksheetMut<'a> {
         Ok(self)
     }
 
-    fn check_style_id(&self, at: CellRef, xf: u32) -> Result<()> {
+    pub(super) fn check_style_id(&self, at: CellRef, xf: u32) -> Result<()> {
         let count = self.wb.styles()?.cell_format_count();
         if usize::try_from(xf).map_or(true, |i| i >= count) {
             let e = Error::invalid_input(format!(
@@ -632,8 +640,17 @@ impl WorksheetMut<'_> {
             .upsert_plan(&ws, key_col, key.into(), fields)
             .map_err(|e| e.context(sheet_context(self.name())))?;
         if plan.created {
+            let mut staged;
+            let pkg = if self.wb.pending.tables.keys().any(|(i, _)| *i == self.i) {
+                staged = self.wb.pkg.clone();
+                self.wb.pending.apply(&mut staged)?;
+                self.wb.write_sheet_parts(&mut staged, self.i)?;
+                &staged
+            } else {
+                &self.wb.pkg
+            };
             super::facts::check_insert(
-                &self.wb.pkg,
+                pkg,
                 self.wb.worksheet_part(self.i)?,
                 &ws.xml,
                 &self.wb.limits,

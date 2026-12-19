@@ -235,7 +235,7 @@ impl Workbook {
     }
 
     /// Refuses to edit `part` for sheet `i` when another sheet uses it too.
-    fn check_not_shared(&self, i: usize, part: &str) -> Result<()> {
+    pub(super) fn check_not_shared(&self, i: usize, part: &str) -> Result<()> {
         for j in (0..self.sheets.len()).filter(|j| *j != i) {
             let Ok(sheet) = self.worksheet_part(j) else {
                 continue;
@@ -244,7 +244,7 @@ impl Workbook {
             let shared = rels.items.iter().filter(|r| !r.external).any(|r| {
                 self.pkg
                     .checked_target(sheet, &r.target)
-                    .is_ok_and(|t| self.pkg.stored_name(&t) == self.pkg.stored_name(part))
+                    .is_ok_and(|t| t.eq_ignore_ascii_case(part))
             });
             if shared {
                 return Err(Error::unsupported(format!(
@@ -841,7 +841,7 @@ fn shape(at: CellRef, text: &str, id: u32) -> String {
 
 impl Shell {
     /// Adds relationship `id` of transitional type `kind`.
-    fn add_rel(&mut self, id: &str, kind: &str, target: String, external: bool) {
+    pub(super) fn add_rel(&mut self, id: &str, kind: &str, target: String, external: bool) {
         self.rels.items.push(crate::package::Relationship {
             id: id.to_owned(),
             rel_type: format!("{}/{kind}", REL_NAMESPACES[0]),

@@ -16,6 +16,7 @@
 
 param(
     [string]$OutDir = (Join-Path $PSScriptRoot '..\tests\fixtures'),
+    [switch]$TablesOnly,
     [int]$TimeoutSec = 120
 )
 
@@ -139,6 +140,49 @@ function Make-Rich($excel) {
     Save-Book $excel $b.Book 'rich.xlsx' 51
 }
 
+function Make-Tables($excel) {
+    foreach ($kind in 'basic','totals','formulas','filter','two','keys','mixed') {
+        $b = New-Book $excel; $ws = $b.Sheet
+        $ws.Name = 'Aral' + [char]0x131 + 'k'
+        $ws.Range('A1').Value2 = 'No'
+        $ws.Range('B1').Value2 = [string][char]0xDC + 'r' + [char]0xFC + 'n'
+        $ws.Range('C1').Value2 = 'Tutar'
+        for ($i = 2; $i -le 4; $i++) {
+            $ws.Cells.Item($i,1).Value2 = [double](99+$i)
+            $ws.Cells.Item($i,2).Value2 = "Item $i"
+            $ws.Cells.Item($i,3).Value2 = [double]($i*10)
+        }
+        $ws.Range('D5').Value2 = 'keep'
+        $ws.Range('D6').Value2 = 'also keep'
+        $lo = $ws.ListObjects.Add(1, $ws.Range('A1:C4'), $null, 1)
+        $lo.Name = 'Satislar'
+        switch ($kind) {
+            totals { $lo.ShowTotals = $true; $lo.ListColumns.Item(3).TotalsCalculation = 1 }
+            formulas { $ws.Range('C2:C4').Formula = '=[@No]*2' }
+            filter { [void]$lo.Range.AutoFilter(3, '>25') }
+            keys { $ws.Range('A2').Value2 = 'Istanbul'; $ws.Range('A3').Value2 = 'Toplam' }
+            two {
+                $other = $b.Book.Worksheets.Add()
+                $other.Name = 'Other'
+                $other.Range('A1').Value2 = 'ID'
+                $other.Range('A2').Value2 = [double]1
+                $other.ListObjects.Add(1,$other.Range('A1:A2'),$null,1).Name = 'Second'
+            }
+            mixed {
+                $co = $ws.ChartObjects().Add(310,10,300,200)
+                $co.Chart.ChartType = 51
+                $co.Chart.SetSourceData($ws.Range('B1:C4'))
+                [void]$ws.Range('D5').AddComment('Do not change')
+                $mod = $b.Book.VBProject.VBComponents.Add(1)
+                $mod.Name = 'Module1'
+                $mod.CodeModule.AddFromString("Public Sub Hello()`r`nEnd Sub`r`n")
+            }
+        }
+        if ($kind -eq 'mixed') { Save-Book $excel $b.Book 'table-mixed.xlsm' 52 }
+        else { Save-Book $excel $b.Book "table-$kind.xlsx" 51 }
+    }
+}
+
 function Test-NoPersonalData([string[]]$files, [string[]]$needles) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $bad = @()
@@ -165,11 +209,13 @@ try {
     $session = Start-ExcelSession -TimeoutSec $TimeoutSec
     $excel = $session.Excel
     $needles = @($excel.UserName, $env:USERNAME, [Environment]::UserName) | Where-Object { $_ } | Select-Object -Unique
-    Make-Basic $excel
-    Make-Styled $excel
-    Make-Macro $excel
-    Make-Chart $excel
-    Make-Rich $excel
+    if ($TablesOnly) { Make-Tables $excel } else {
+        Make-Basic $excel
+        Make-Styled $excel
+        Make-Macro $excel
+        Make-Chart $excel
+        Make-Rich $excel
+    }
 } finally {
     if ($null -ne $session) {
         $guard = $session.Guard
@@ -180,6 +226,7 @@ try {
 }
 
 $files = @('basic.xlsx', 'styled.xlsx', 'macro.xlsm', 'chart.xlsx', 'rich.xlsx') | ForEach-Object { Join-Path $OutDir $_ }
+if ($TablesOnly) { $files = (Get-ChildItem -LiteralPath $OutDir -Filter 'table-*.xls*').FullName }
 $bad = Test-NoPersonalData $files $needles
 if ($bad.Count -gt 0) { $bad | ForEach-Object { Write-Output "PERSONAL DATA: $_" }; exit 1 }
 Write-Output "personal-data scan clean ($($needles.Count) names checked)"

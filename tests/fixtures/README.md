@@ -24,3 +24,10 @@ Excel quirks worth knowing when reading these:
 - `#,##0.00` is a built-in number format, so `styled.xlsx` has no `numFmt`
   entry for it; the custom `yyyy\-mm\-dd` in `basic.xlsx` is the `numFmts` case.
 - The `xl/calcChain.xml` part exists only in `basic.xlsx` (the one with a formula).
+
+## Named tables
+
+Run `tools/make-fixtures.ps1 -TablesOnly` in Windows PowerShell with desktop Excel.
+The seven synthetic table files cover a plain table, totals, a calculated
+column, a numeric filter, tables on two sheets, Turkish keys and a macro
+workbook with a chart and note. The last one needs VBA project access.

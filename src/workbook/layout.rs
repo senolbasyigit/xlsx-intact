@@ -738,6 +738,17 @@ impl WorksheetMut<'_> {
             ))));
         }
         let i = self.i;
+        if self
+            .wb
+            .pending
+            .tables
+            .iter()
+            .any(|((sheet, _), r)| *sheet == i && overlap(*r, range))
+        {
+            return Ok(Some(Error::unsupported(
+                "cells of an Excel table cannot be merged",
+            )));
+        }
         if let Some(why) = self.wb.facts(i)?.merge_refused(range) {
             return Ok(Some(Error::unsupported(why)));
         }
@@ -1133,7 +1144,7 @@ fn freeze_view(raw: &[u8], p: &str, at: CellRef, limits: &Limits) -> Result<Vec<
 }
 
 /// The merged ranges of the list in `shell`.
-fn merges(shell: &Shell, limits: &Limits) -> Result<Vec<Range>> {
+pub(super) fn merges(shell: &Shell, limits: &Limits) -> Result<Vec<Range>> {
     let Some(raw) = shell.raw("mergeCells") else {
         return Ok(Vec::new());
     };

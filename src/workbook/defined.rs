@@ -45,7 +45,7 @@ pub(super) fn quoted(sheet: &str) -> String {
 }
 
 /// Checks a name by Excel's rules.
-fn check_name(name: &str) -> Result<()> {
+pub(super) fn check_name(name: &str) -> Result<()> {
     let bad = |why: &str| {
         let shown: String = name.chars().take(64).collect();
         Err(Error::invalid_input(format!("name '{shown}': {why}")))
@@ -155,6 +155,7 @@ impl Workbook {
     /// cannot be read.
     pub fn define_name(&mut self, name: &str, formula: &str) -> Result<()> {
         check_name(name)?;
+        self.check_table_name(name)?;
         self.put_name(name, None, Some(formula))
     }
 

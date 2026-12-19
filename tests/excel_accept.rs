@@ -650,3 +650,79 @@ fn excel_accepts_rows_written_as_structs() {
         "B2:D5|2026-12-15",
     );
 }
+
+#[test]
+#[ignore = "needs desktop Excel; EXCEL_ACCEPT=1"]
+fn excel_accepts_named_tables() {
+    use xlsx_intact::{TableOptions, TableStyle};
+    let mut wb = Workbook::open(fixture("table-basic.xlsx")).unwrap();
+    let mut s = wb.sheet_mut("Aralık").unwrap();
+    for n in [104_i64, 105] {
+        s.append_table_row(
+            "Satislar",
+            &[
+                ("No", n.into()),
+                ("Ürün", "Pen".into()),
+                ("Tutar", 45.into()),
+            ],
+        )
+        .unwrap();
+    }
+    s.set("F1", "Code").unwrap().set("F2", "X").unwrap();
+    s.create_table(
+        "F1:F2",
+        TableOptions::new("Products").style(TableStyle::new("TableStyleMedium5")),
+    )
+    .unwrap();
+    s.append_table_row("Products", &[("Code", "Y".into())])
+        .unwrap();
+    accept_where(
+        &wb.to_bytes().unwrap(),
+        "tables.xlsx",
+        "$s=$wb.Worksheets.Item(1); $t=$s.ListObjects.Item('Satislar'); @($t.ListRows.Count,$t.Range.Address(),$t.AutoFilter.Range.Address(),$s.Range('A5').Value2,$s.Range('A6').Value2,$s.Range('D5').Value2,$s.Range('D6').Value2,$s.ListObjects.Item('Products').Range.Address()) -join '|'",
+        "5|$A$1:$C$6|$A$1:$C$6|104|105|keep|also keep|$F$1:$F$3",
+    );
+}
+#[test]
+#[ignore = "needs desktop Excel; EXCEL_ACCEPT=1"]
+fn excel_accepts_table_calculations() {
+    for (file, expr, want) in [
+        (
+            "table-totals.xlsx",
+            "@($t.Range.Address(),$t.AutoFilter.Range.Address(),$t.DataBodyRange.Address(),$t.TotalsRowRange.Address(),$s.Range('C6').Value2,$s.Range('A6').Value2) -join '|'",
+            "$A$1:$C$6|$A$1:$C$6|$A$2:$C$5|$A$6:$C$6|140|Toplam",
+        ),
+        ("table-formulas.xlsx", "$s.Range('C5').Value2", "208"),
+        (
+            "table-filter.xlsx",
+            "@($s.Rows.Item(5).Hidden,$s.Rows.Item(6).Hidden) -join '|'",
+            "True|False",
+        ),
+    ] {
+        let mut wb = Workbook::open(fixture(file)).unwrap();
+        let mut s = wb.sheet_mut("Aralık").unwrap();
+        let mut fields = vec![("No", 104.into())];
+        if file.contains("filter") {
+            s.clear("D5").unwrap().clear("D6").unwrap();
+            s.append_table_row("Satislar", &[("Tutar", 5.into())])
+                .unwrap();
+        }
+        if !file.contains("formulas") {
+            fields.push(("Tutar", 50.into()))
+        }
+        s.append_table_row("Satislar", &fields).unwrap();
+        let bytes = wb.to_bytes().unwrap();
+        if file.contains("totals") {
+            // Excel includes totals in the COM range, but not in autoFilter/@ref.
+            assert!(
+                part_text(&bytes, "xl/tables/table1.xml").contains(r#"<autoFilter ref="A1:C5""#)
+            );
+        }
+        accept_where(
+            &bytes,
+            file,
+            &format!("$s=$wb.Worksheets.Item(1); $t=$s.ListObjects.Item('Satislar'); {expr}"),
+            want,
+        );
+    }
+}

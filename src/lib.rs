@@ -63,8 +63,9 @@ pub use sheet::Cell;
 pub use table::{CellField, ExcelDate, Row, RowCells, RowColumn, Table, TrIssue, Upsert, tr};
 pub use workbook::{
     Accept, ColumnProperties, Comment, Compare, ConditionalFormat, ConditionalFormatInfo,
-    DefinedName, IconSet, Link, Margins, OnInvalid, Operand, Orientation, PageSetup, Paper,
-    RowProperties, SheetProtection, Validation, Workbook, Worksheet, WorksheetMut,
+    DefinedName, ExcelTable, ExcelTableColumn, FilterState, IconSet, Link, Margins, OnInvalid,
+    Operand, Orientation, PageSetup, Paper, RowProperties, SheetProtection, TableOptions,
+    TableStyle, Validation, Workbook, Worksheet, WorksheetMut,
 };
 
 /// Implements [`trait@Row`] for a struct with named fields; the attributes are
