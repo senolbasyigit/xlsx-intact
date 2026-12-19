@@ -9,7 +9,9 @@
 
 mod book_xml;
 mod defined;
+mod drawing;
 mod facts;
+pub use drawing::{Anchor, DrawingInfo, Shape, ShapeKind};
 mod layout;
 mod links;
 mod list_objects;

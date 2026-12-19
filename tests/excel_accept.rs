@@ -755,3 +755,52 @@ fn excel_accepts_theme_updates() {
         );
     }
 }
+
+#[test]
+#[ignore = "needs desktop Excel; EXCEL_ACCEPT=1"]
+fn excel_accepts_pictures_shapes_and_forms() {
+    use xlsx_intact::{Anchor, Shape, ShapeKind};
+    for first in [true, false] {
+        let mut w = Workbook::open(fixture("macro.xlsm")).unwrap();
+        let mut s = w.sheet_mut("Sheet1").unwrap();
+        if first {
+            s.set_comment("A3", "Existing note").unwrap();
+        }
+        s.add_button("C3:E4", "Run", Some("Hello")).unwrap();
+        if !first {
+            s.set_comment("A3", "Existing note").unwrap();
+        }
+        let id = s
+            .add_image(
+                Anchor::new("H3", 100, 80).unwrap(),
+                &fixture_bytes("tile.png"),
+                "Logo",
+            )
+            .unwrap();
+        s.set_drawing_anchor(id, Anchor::new("H4", 120, 80).unwrap())
+            .unwrap();
+        s.add_image(
+            Anchor::new("K3", 90, 80).unwrap(),
+            &fixture_bytes("tile.jpg"),
+            "JPEG",
+        )
+        .unwrap();
+        for (pos, k) in [
+            ("B9", ShapeKind::Arrow),
+            ("F9", ShapeKind::Rectangle),
+            ("K9", ShapeKind::TextBox),
+        ] {
+            s.add_shape(
+                Anchor::new(pos, 120, 35).unwrap(),
+                &Shape::new(k, "Run & read").assign_macro("Hello"),
+            )
+            .unwrap();
+        }
+        accept_where(
+            &w.to_bytes().unwrap(),
+            "drawings.xlsm",
+            "$s=$wb.Worksheets.Item(1); $b=$s.Buttons().Item(1); $p=$s.Pictures().Item(1); @($s.Comments.Count,$s.Buttons().Count,$b.Caption,($b.OnAction -match 'Hello$'),$s.Pictures().Count,$p.TopLeftCell.Address(),[math]::Round($p.Width),($s.Shapes.Item('Shape 3').OnAction -match 'Hello$')) -join '|'",
+            "1|1|Run|True|2|$H$4|90|True",
+        );
+    }
+}

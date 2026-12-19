@@ -609,7 +609,7 @@ fn load_comments(wb: &mut Workbook, i: usize) -> Result<SheetPart> {
     Ok((None, xml.into_bytes(), None))
 }
 
-fn load_vml(wb: &mut Workbook, i: usize) -> Result<SheetPart> {
+pub(super) fn load_vml(wb: &mut Workbook, i: usize) -> Result<SheetPart> {
     let limits = wb.limits.clone();
     let sheet = wb.worksheet_part(i)?.to_owned();
     let shell = wb.shell(i)?;

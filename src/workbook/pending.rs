@@ -8,6 +8,7 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Pending {
+    pub(super) rels: BTreeMap<String, crate::package::Relationships>,
     pub(super) tables: BTreeMap<(usize, u32), (crate::CellRef, crate::CellRef)>,
     pub(super) theme: Option<(String, Option<String>)>,
     parts: BTreeMap<String, (Vec<u8>, &'static str)>,
@@ -20,6 +21,9 @@ impl Pending {
         for (path, (bytes, ct)) in &self.parts {
             let new = pkg.stored_name(path).is_none();
             pkg.set_part(path, bytes.clone(), new.then_some(ct))?;
+        }
+        for (path, rels) in &self.rels {
+            pkg.set_rels(path, rels)?;
         }
         Ok(())
     }
