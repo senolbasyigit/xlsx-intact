@@ -1,6 +1,6 @@
 [package]
 name = "xlsx-intact"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -10,7 +10,7 @@ description = "Read, create and edit Excel .xlsx/.xlsm files without losing what
 keywords = ["excel", "xlsx", "xlsm", "spreadsheet", "office"]
 categories = ["parser-implementations", "encoding"]
 readme = "README.md"
-exclude = ["/.github", "/assets", "/docs", "/spike", "/tools", "/tests", "/derive", "/.gitattributes"]
+include = ["src/**/*.rs", "Cargo.toml", "README.md", "LICENSE-APACHE", "LICENSE-MIT"]
 
 [dependencies]
 miniz_oxide = "0.9.1"

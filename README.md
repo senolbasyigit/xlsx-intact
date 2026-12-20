@@ -37,22 +37,20 @@ broken report.
 </p>
 
 - ✏️ **Only what you edit changes.** The cells you set are spliced into the
-  worksheet XML in place; every other byte of that sheet stays as it was.
+  worksheet XML in place. Table and drawing edits update the related parts.
 - 🧱 **Everything else is copied byte for byte.** Untouched ZIP entries keep
   their original compressed data and records. VBA projects, charts,
   drawings, pivot tables, comments, custom XML and parts this crate has
   never heard of survive the round trip.
-- 🎯 **Open + save with no edits gives back the identical file.** Not an
-  equivalent one: the same bytes.
-- ✅ **Excel opens the result without a repair prompt.** The acceptance
-  suite opens every kind of file this crate writes in desktop Excel and
-  fails on any repair dialog.
+- 🎯 **Open + save with no edits gives back the identical file.**
+- ✅ **Tested in desktop Excel.** The acceptance suite opens generated
+  workbooks and fails on repair dialogs or unexpected results.
 
 ## ⚡ Quick start
 
 ```toml
 [dependencies]
-xlsx-intact = "0.2"
+xlsx-intact = "0.3"
 ```
 
 ```rust,no_run
@@ -344,6 +342,94 @@ fn main() -> xlsx_intact::Result<()> {
 - Text and numeric keys are distinct. `"001"` never matches `1`.
 - `check_tr` reports possible problems without changing any cells.
 
+### Named Excel tables and charts
+
+Use `excel_tables()` or `excel_table("Sales")` for an Excel **ListObject**.
+These use the stored boundaries, including pending edits. `find_table`
+still discovers ordinary ranges by heading.
+
+```rust
+use xlsx_intact::{
+    Anchor, Chart, ChartKind, ChartSeries, Rgb, SparklineKind, TableOptions,
+    TableStyle, Workbook,
+};
+
+fn main() -> xlsx_intact::Result<()> {
+    let mut book = Workbook::new();
+    book.set_theme_color(4, Rgb(33, 99, 170))?;
+    let mut sheet = book.sheet_mut("Sheet1")?;
+    sheet.set("A1", "Month")?.set("B1", "Amount")?
+         .set("A2", "Jan")?.set("B2", 120)?;
+    sheet.create_table("A1:B2", TableOptions::new("Sales")
+        .style(TableStyle::new("TableStyleMedium5")))?;
+    sheet.append_table_row("Sales", &[("Month", "Feb".into()), ("Amount", 140.into())])?;
+    let chart = Chart::new(ChartKind::Column).title("Sales")
+        .series(ChartSeries::new("Amount", "B2:B3")?.categories("A2:A3")?);
+    let id = sheet.add_chart(Anchor::new("D2", 420, 240)?, &chart)?;
+
+    sheet.upsert_table_by("Sales", "Month", "Mar", &[("Amount", 165.into())])?;
+    // Extending a table leaves existing chart sources alone.
+    sheet.set_chart_series_ranges(id, 0,
+        &ChartSeries::new("Amount", "B2:B4")?.categories("A2:A4")?)?;
+    sheet.add_sparkline("B5", "B2:B4", SparklineKind::Line)?;
+
+    let saved = book.to_bytes()?;
+    let reopened = Workbook::from_bytes(saved)?;
+    let sheet = reopened.sheet("Sheet1")?;
+    assert_eq!(sheet.excel_table("Sales")?.range().1.to_string(), "B4");
+    assert_eq!(sheet.charts()?[0].title, "Sales");
+    assert_eq!(sheet.sparklines()?.len(), 1);
+    Ok(())
+}
+```
+
+- **Appending** needs free cells across the table width. Adjacent columns
+  stay in place. Duplicate keys, occupied targets and ambiguous references
+  fail before the row is written. Use `append_table_rows` for batches of
+  ordinary rows. It checks the entire batch and extends the table once.
+- **Single-row appends** can also move a standard structured `SUBTOTAL`
+  row, carry forward arithmetic on current-row structured references and
+  evaluate one numeric custom filter when hiding a row is safe. More
+  complex formulas, filter combinations and sorted ranges can return
+  `Unsupported`. The library does not shift worksheet rows.
+- **Chart edits** use the drawing id from `charts()` or `add_chart`.
+  `set_chart_title` changes the title. `set_chart_series_ranges` rebuilds
+  a zero-based series from worksheet cells. Supply numeric X values for
+  scatter and bubble charts and a size range for bubbles. Formulas with
+  unverified results and linked data are refused. Missing cells stay gaps.
+  Rebind explicitly after changing the source cells to refresh the cache.
+
+| Chart family | Creation and range editing covered by the Excel tests |
+|---|---|
+| Column, bar, line, area | Stacked and percent stacked, markers on lines, 3D variants, cylinder, cone and pyramid bars or columns |
+| Pie, doughnut, radar | Exploded slices, pie of pie, bar of pie, radar with markers or fill |
+| Scatter, bubble | Points, straight or smooth lines with or without markers, bubble sizes and 3D shading |
+| Combo, stock, surface | Columns plus a line on the secondary axis, high-low-close with optional open and volume, surface and contour with or without wireframe |
+| Histogram, Pareto, box and whisker, waterfall, funnel | ChartEx data, automatic bins, waterfall totals and compatibility shapes |
+| Treemap, sunburst | Nested categories in adjacent columns, outermost first |
+
+**Region maps are experimental.** The library writes ChartEx region data
+and a fallback shape. The desktop build used for testing kept the map
+part on save and displayed the fallback. Native map rendering requires a
+supporting Excel installation and remains unverified.
+
+### Pictures, shapes, buttons and themes
+
+- `add_image` embeds PNG or JPEG bytes. `drawings` lists objects and
+  `image_bytes` reads an embedded picture. `Anchor::new("D2", 160, 80)`
+  takes a cell and pixel dimensions. Use `set_drawing_anchor` to move or
+  resize a one-cell anchor without editing shared media.
+- `add_shape` draws a rectangle, arrow or text box. In an existing macro
+  workbook, use `Shape::assign_macro` or create a Forms button with
+  `add_button("D1:E2", "Run", Some("Hello"))`. These calls link to a
+  macro. They neither write nor execute VBA.
+- `SparklineGroup` groups line, column or win/loss sparklines. Configure
+  blank cells, hidden data and color before calling `add_sparkline_group`.
+- `theme_palette`, `set_theme_palette` and `set_theme_color` read or update
+  the 12 theme slots. A missing theme is created on the first write.
+  Explicit RGB colors stay fixed. `discard_edits` rolls back pending object
+  and palette edits along with pending cells.
+
 ### 🦀 Rows as structs
 
 ```rust,no_run
@@ -481,7 +567,7 @@ under `.xlsm`), because Excel would refuse to open it.
   ([`miniz_oxide`](https://crates.io/crates/miniz_oxide) for deflate). The
   ZIP container, the XML reader and writer and the OOXML package layer are
   this crate's own, small, auditable code.
-- **Untrusted input never panics.** Size, count and nesting limits
+- **Bounded parsing.** Size, count and nesting limits
   (`Limits`) stop zip bombs and absurd sheet or relationship counts, and
   XML entity declarations are refused, so entity-expansion attacks cannot
   happen.
@@ -494,23 +580,22 @@ under `.xlsm`), because Excel would refuse to open it.
 
 ## 🗺️ Roadmap
 
-`0.2` covers everyday editing: values, formulas, formatting, layout, rules
-and tables. What comes next:
+Version 0.3 adds named Excel tables, themes, pictures, shapes, Forms
+buttons, charts and sparklines. Planned milestones follow.
 
 | Version | Planned |
 |---|---|
-| **0.3** | Excel tables, images, shapes, charts, sparklines, themes |
 | **0.4** | VBA: read, export `.bas`, generate from source, replace modules, convert `.xlsx` ↔ `.xlsm` |
 | **0.5** | Formula parser; insert and delete rows and columns with references shifted |
 | **0.6** | Calculation engine |
 | **0.7** | Reading `.xlsb`, `.xls` and `.ods` |
 | **0.8** | Pivot tables, external connections, slicers |
 
-### Not in 0.2 yet
+### Current limits
 
 - Calculating formulas. Excel recalculates them on open; a workbook set to
   *manual* calculation keeps the old results until you press F9.
-- Inserting or deleting rows and columns; creating charts; writing VBA.
+- Inserting or deleting entire rows or columns, and writing VBA.
 - `.xls`, `.xlsb`, `.ods`, or converting between `.xlsx` and `.xlsm`.
 - Changing the value of a table header cell, an array formula cell or the
   first cell of a shared formula (their format can be changed).
