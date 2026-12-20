@@ -345,10 +345,10 @@ impl WorksheetMut<'_> {
     /// Embed a PNG or JPEG, without transcoding it. Returns its drawing id.
     pub fn add_image(&mut self, anchor: Anchor, bytes: &[u8], description: &str) -> Result<u32> {
         check_text(description)?;
-        let (ext, ct) = image_format(bytes)?;
         if bytes.len() as u64 > self.wb.limits.max_part_size {
             return Err(Error::limit("max_part_size"));
         }
+        let (ext, ct) = image_format(bytes)?;
         let res = Resource {
             kind: "image",
             stem: "../media/image",
@@ -562,16 +562,83 @@ impl Worksheet<'_> {
     }
 }
 fn image_format(bytes: &[u8]) -> Result<(&'static str, &'static str)> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
-        && bytes.len() >= 45
-        && bytes.ends_with(b"IEND\xaeB`\x82")
-        && bytes[16..20] != [0; 4]
-        && bytes[20..24] != [0; 4]
-    {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") && valid_png(&bytes[8..]) {
         return Ok((".png", "image/png"));
     }
-    if bytes.starts_with(&[255, 216, 255]) && bytes.ends_with(&[255, 217]) && bytes.len() > 16 {
+    if bytes.starts_with(&[255, 216, 255])
+        && bytes.ends_with(&[255, 217])
+        && valid_jpeg(&bytes[2..])
+    {
         return Ok((".jpeg", "image/jpeg"));
     }
     Err(Error::invalid_input("expected PNG or JPEG data"))
+}
+
+// Validate the container without decompressing pixel data.
+fn valid_png(mut bytes: &[u8]) -> bool {
+    let mut header = false;
+    let mut pixels = false;
+    while bytes.len() >= 12 {
+        let len = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+        if len > bytes.len() - 12 {
+            return false;
+        }
+        let chunk = &bytes[4..8 + len];
+        if crate::codec::crc32::crc32(chunk).to_be_bytes() != bytes[8 + len..12 + len] {
+            return false;
+        }
+        bytes = &bytes[12 + len..];
+        match &chunk[..4] {
+            b"IHDR" => {
+                if header || len != 13 || chunk[4..8] == [0; 4] || chunk[8..12] == [0; 4] {
+                    return false;
+                }
+                header = true;
+            }
+            b"IDAT" => pixels |= len > 0,
+            b"IEND" => return bytes.is_empty() && len == 0 && header && pixels,
+            _ => (),
+        }
+    }
+    false
+}
+
+fn valid_jpeg(mut bytes: &[u8]) -> bool {
+    let mut frame = false;
+    while let Some(rest) = bytes.strip_prefix(&[255]) {
+        bytes = rest;
+        while bytes.first() == Some(&255) {
+            bytes = &bytes[1..];
+        }
+        if bytes.len() < 3 {
+            return false;
+        }
+        let marker = bytes[0];
+        let len = usize::from(u16::from_be_bytes([bytes[1], bytes[2]]));
+        if len < 2 || len >= bytes.len() {
+            return false;
+        }
+        match marker {
+            0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
+                if len < 11
+                    || bytes[4..6] == [0; 2]
+                    || bytes[6..8] == [0; 2]
+                    || len != 8 + 3 * usize::from(bytes[8])
+                {
+                    return false;
+                }
+                frame = true;
+            }
+            0xda => {
+                return frame
+                    && len >= 8
+                    && len == 6 + 2 * usize::from(bytes[3])
+                    && bytes.len() > len + 3;
+            }
+            0 | 0xd0..=0xd9 => return false,
+            _ => (),
+        }
+        bytes = &bytes[1 + len..];
+    }
+    false
 }

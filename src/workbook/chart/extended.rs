@@ -12,13 +12,17 @@ pub(super) fn title(v: &str) -> String {
 pub(super) fn dim(d: &Data, numeric: bool, kind: &str) -> String {
     let tag = if numeric { "numDim" } else { "strDim" };
     let mut s = format!(
-        r#"<cx:{tag} xmlns:cx="{CX}" type="{kind}"><cx:f>{}</cx:f><cx:lvl ptCount="{}">"#,
-        d.reference, d.count
+        r#"<cx:{tag} xmlns:cx="{CX}" type="{kind}"><cx:f>{}</cx:f>"#,
+        d.reference
     );
-    for (i, v) in &d.values {
-        let _ = write!(s, r#"<cx:pt idx="{i}">{v}</cx:pt>"#);
+    for level in std::iter::once(&d.values).chain(&d.parents) {
+        let _ = write!(s, r#"<cx:lvl ptCount="{}">"#, d.count);
+        for (i, v) in level {
+            let _ = write!(s, r#"<cx:pt idx="{i}">{v}</cx:pt>"#);
+        }
+        s.push_str("</cx:lvl>");
     }
-    let _ = write!(s, "</cx:lvl></cx:{tag}>");
+    let _ = write!(s, "</cx:{tag}>");
     s
 }
 pub(super) fn write(c: &Chart, series: &[Series<'_>]) -> Result<String> {
@@ -79,19 +83,23 @@ pub(super) fn write(c: &Chart, series: &[Series<'_>]) -> Result<String> {
             );
         }
         let _ = write!(x, r#"<cx:dataId val="{i}"/><cx:layoutPr>"#);
-        match c.kind{
-            RegionMap=>x.push_str(r#"<cx:regionLabelLayout val="bestFitOnly"/><cx:geography cultureLanguage="en-US" cultureRegion="US" attribution=""/>"#),
-            Treemap=>x.push_str(r#"<cx:parentLabelLayout val="overlapping"/>"#),
-            Histogram=>x.push_str(r#"<cx:binning intervalClosed="r"/>"#),
-            Pareto=>x.push_str("<cx:aggregation/>"),
-            BoxWhisker=>x.push_str(r#"<cx:visibility meanLine="0" meanMarker="1" nonoutliers="0" outliers="1"/><cx:statistics quartileMethod="exclusive"/>"#),
-            Waterfall=>{
+        match c.kind {
+            RegionMap => x.push_str(r#"<cx:regionLabelLayout val="bestFitOnly"/><cx:geography cultureLanguage="en-US" cultureRegion="US" attribution=""/>"#),
+            Treemap => x.push_str(r#"<cx:parentLabelLayout val="overlapping"/>"#),
+            Histogram => x.push_str(r#"<cx:binning intervalClosed="r"/>"#),
+            Pareto => x.push_str("<cx:aggregation/>"),
+            BoxWhisker => x.push_str(r#"<cx:visibility meanLine="0" meanMarker="1" nonoutliers="0" outliers="1"/><cx:statistics quartileMethod="exclusive"/>"#),
+            Waterfall => {
                 x.push_str("<cx:subtotals>");
-                for n in &c.totals{if *n>=s.val.count{return Err(Error::invalid_input("subtotal outside series"))}
-                    let _=write!(x,r#"<cx:idx val="{n}"/>"#);}
+                for n in &c.totals {
+                    if *n >= s.val.count {
+                        return Err(Error::invalid_input("subtotal outside series"));
+                    }
+                    let _ = write!(x, r#"<cx:idx val="{n}"/>"#);
+                }
                 x.push_str("</cx:subtotals>");
             }
-            _=>()
+            _ => ()
         }
         x.push_str("</cx:layoutPr>");
         if c.kind == Pareto {
@@ -129,12 +137,54 @@ pub(in crate::workbook) fn stage_styles(w: &mut Workbook, path: &str) -> Result<
     let (palette, palette_target) = w.allocate_part(path, "colors", ".xml")?;
     const NS: &str = "http://schemas.microsoft.com/office/drawing/2012/chartStyle";
     let mut xml = format!(r#"<cs:chartStyle xmlns:cs="{NS}" xmlns:a="{A}" id="410">"#);
-    for name in "axisTitle categoryAxis chartArea dataLabel dataLabelCallout dataPoint dataPoint3D dataPointLine dataPointMarker dataPointMarkerLayout dataPointWireframe dataTable downBar dropLine errorBar floor gridlineMajor gridlineMinor hiLoLine leaderLine legend plotArea plotArea3D seriesAxis seriesLine title trendline trendlineLabel upBar valueAxis wall".split_whitespace(){
-        if name=="dataPointMarkerLayout"{xml.push_str(r#"<cs:dataPointMarkerLayout symbol="circle" size="5"/>"#);continue}
-        let text=if name=="title"{1400}else{1000};
-        let _=write!(xml,r#"<cs:{name}><cs:lnRef idx="0"/><cs:fillRef idx="0"/><cs:effectRef idx="0"/><cs:fontRef idx="minor"><a:schemeClr val="tx1"/></cs:fontRef>"#);
-        if name=="dataPoint"{xml.push_str(r#"<cs:spPr><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></cs:spPr>"#)}
-        let _=write!(xml,r#"<cs:defRPr sz="{text}"/></cs:{name}>"#);
+    for name in [
+        "axisTitle",
+        "categoryAxis",
+        "chartArea",
+        "dataLabel",
+        "dataLabelCallout",
+        "dataPoint",
+        "dataPoint3D",
+        "dataPointLine",
+        "dataPointMarker",
+        "dataPointMarkerLayout",
+        "dataPointWireframe",
+        "dataTable",
+        "downBar",
+        "dropLine",
+        "errorBar",
+        "floor",
+        "gridlineMajor",
+        "gridlineMinor",
+        "hiLoLine",
+        "leaderLine",
+        "legend",
+        "plotArea",
+        "plotArea3D",
+        "seriesAxis",
+        "seriesLine",
+        "title",
+        "trendline",
+        "trendlineLabel",
+        "upBar",
+        "valueAxis",
+        "wall",
+    ] {
+        if name == "dataPointMarkerLayout" {
+            xml.push_str(r#"<cs:dataPointMarkerLayout symbol="circle" size="5"/>"#);
+            continue;
+        }
+        let text = if name == "title" { 1400 } else { 1000 };
+        let _ = write!(
+            xml,
+            r#"<cs:{name}><cs:lnRef idx="0"/><cs:fillRef idx="0"/><cs:effectRef idx="0"/><cs:fontRef idx="minor"><a:schemeClr val="tx1"/></cs:fontRef>"#
+        );
+        if name == "dataPoint" {
+            xml.push_str(
+                r#"<cs:spPr><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></cs:spPr>"#,
+            )
+        }
+        let _ = write!(xml, r#"<cs:defRPr sz="{text}"/></cs:{name}>"#);
     }
     xml.push_str("</cs:chartStyle>");
     let mut colors =

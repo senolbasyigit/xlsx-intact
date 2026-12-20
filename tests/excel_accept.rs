@@ -695,6 +695,11 @@ fn excel_accepts_table_calculations() {
             "@($t.Range.Address(),$t.AutoFilter.Range.Address(),$t.DataBodyRange.Address(),$t.TotalsRowRange.Address(),$s.Range('C6').Value2,$s.Range('A6').Value2) -join '|'",
             "$A$1:$C$6|$A$1:$C$6|$A$2:$C$5|$A$6:$C$6|140|Toplam",
         ),
+        (
+            "table-combined.xlsx",
+            "@($t.Range.Address(),$s.Rows.Item(5).Hidden,$s.Rows.Item(6).Hidden,$s.Range('C5').Value2,$s.Range('C6').Value2,$s.Range('C7').Value2) -join '|'",
+            "$A$1:$C$7|True|False|200|208|618",
+        ),
         ("table-formulas.xlsx", "$s.Range('C5').Value2", "208"),
         (
             "table-filter.xlsx",
@@ -710,7 +715,10 @@ fn excel_accepts_table_calculations() {
             s.append_table_row("Satislar", &[("Tutar", 5.into())])
                 .unwrap();
         }
-        if !file.contains("formulas") {
+        if file.contains("combined") {
+            s.append_table_row("Satislar", &[("No", 100.into())])
+                .unwrap();
+        } else if !file.contains("formulas") {
             fields.push(("Tutar", 50.into()))
         }
         s.append_table_row("Satislar", &fields).unwrap();
@@ -883,13 +891,21 @@ fn excel_accepts_all_chart_families() -> xlsx_intact::Result<()> {
 #[ignore = "needs desktop Excel; EXCEL_ACCEPT=1"]
 fn excel_accepts_table_dashboard() -> xlsx_intact::Result<()> {
     use xlsx_intact::{Anchor, Chart, ChartKind, ChartSeries, SparklineKind};
+    use xlsx_intact::{Compare, ConditionalFormat, Validation};
     let mut wb = Workbook::open(fixture("table-mixed.xlsm"))?;
+    let mut s = wb.sheet_mut("Aralık")?;
+    s.add_button("B9:D10", "Run", Some("Hello"))?;
+    s.add_validation("E2:E4", &Validation::whole(Compare::between(1, 10)))?;
+    s.add_conditional_format(
+        "C2:C4",
+        &ConditionalFormat::cell(Compare::greater(25), &Style::new().bold()),
+    )?;
+    let mut wb = Workbook::from_bytes(wb.to_bytes()?)?;
     let mut s = wb.sheet_mut("Aralık")?;
     let chart = Chart::new(ChartKind::Column)
         .title("Sales")
         .series(ChartSeries::new("Amount", "C2:C4")?.categories("B2:B4")?);
     let id = s.add_chart(Anchor::new("G24", 400, 220)?, &chart)?;
-    s.add_button("B9:D10", "Run", Some("Hello"))?;
     s.add_image(
         Anchor::new("G19", 80, 60)?,
         &fixture_bytes("tile.png"),
@@ -924,8 +940,33 @@ fn excel_accepts_table_dashboard() -> xlsx_intact::Result<()> {
     accept_where(
         &bytes,
         "dashboard.xlsm",
-        "$s=$wb.Worksheets.Item(1); $t=$s.ListObjects.Item(1); $c=$s.ChartObjects().Item(2).Chart; @($t.ListRows.Count,$t.AutoFilter.Range.Address(),$s.ChartObjects().Count,$c.ChartTitle.Text,($c.SeriesCollection().Item(1).Values -join ','),$s.Range('F5').SparklineGroups.Count,$s.Comments.Count,$s.Pictures().Count,$s.Buttons().Count,($s.Buttons().Item(1).OnAction -match 'Hello$')) -join '|'",
-        "4|$A$1:$C$5|2|Sales|20,30,40,135|1|1|1|1|True",
+        "$s=$wb.Worksheets.Item(1); $t=$s.ListObjects.Item(1); $c=$s.ChartObjects().Item(2).Chart; @($s.Range('E2').Validation.Type,$s.Range('C2').FormatConditions.Count,$s.Range('C5').FormatConditions.Count,$t.ListRows.Count,$t.AutoFilter.Range.Address(),$s.ChartObjects().Count,$c.ChartTitle.Text,($c.SeriesCollection().Item(1).Values -join ','),$s.Range('F5').SparklineGroups.Count,$s.Comments.Count,$s.Pictures().Count,$s.Buttons().Count,($s.Buttons().Item(1).OnAction -match 'Hello$')) -join '|'",
+        "1|1|0|4|$A$1:$C$5|2|Sales|20,30,40,135|1|1|1|1|True",
     );
+    Ok(())
+}
+
+#[test]
+#[ignore]
+fn excel_chart_variants() -> xlsx_intact::Result<()> {
+    let (before, expected, after) = common::gallery::variants()?;
+    for (file, bytes, title) in [
+        ("variants.xlsx", before, "Variant 52"),
+        ("variants-edited.xlsx", after, "Updated"),
+    ] {
+        let expr = format!(
+            "$o=$wb.Worksheets.Item(1).ChartObjects(); $a=$o.Item(1).Chart; if($a.ChartTitle.Text -ne '{title}' -or !$a.SeriesCollection().Item(1).HasDataLabels -or !$a.Axes(1).HasTitle -or !$a.Axes(2).HasTitle){{throw 'missing labels'}}; $types=foreach($i in 1..$o.Count){{$o.Item($i).Chart.ChartType}}; $types -join ','"
+        );
+        accept_where(
+            &bytes,
+            file,
+            &expr,
+            &expected
+                .iter()
+                .map(i32::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
     Ok(())
 }

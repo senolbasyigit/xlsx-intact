@@ -74,7 +74,7 @@ fn plot(chart: &Chart, kind: ChartKind, start: usize, series: &[Series<'_>]) -> 
     if bars || matches!(kind, Line | Line3D | Area | Area3D) {
         let grouping = match chart.grouping {
             Grouping::Standard if bars => "clustered",
-            Grouping::Standard => "standard",
+            Grouping::Standard | Grouping::Depth => "standard",
             Grouping::Stacked => "stacked",
             Grouping::PercentStacked => "percentStacked",
         };
@@ -85,17 +85,25 @@ fn plot(chart: &Chart, kind: ChartKind, start: usize, series: &[Series<'_>]) -> 
             let _ = write!(
                 xml,
                 r#"<c:radarStyle val="{}"/>"#,
-                if chart.markers { "marker" } else { "standard" }
+                if chart.filled {
+                    "filled"
+                } else if chart.markers {
+                    "marker"
+                } else {
+                    "standard"
+                }
             );
         }
         Scatter => {
             let _ = write!(
                 xml,
                 r#"<c:scatterStyle val="{}"/>"#,
-                if chart.smooth {
-                    "smoothMarker"
-                } else {
-                    "marker"
+                match (chart.smooth, chart.connect, chart.markers) {
+                    (true, _, true) => "smoothMarker",
+                    (true, _, false) => "smooth",
+                    (_, true, true) => "lineMarker",
+                    (_, true, false) => "line",
+                    _ => "marker",
                 }
             );
         }
@@ -121,28 +129,32 @@ fn plot(chart: &Chart, kind: ChartKind, start: usize, series: &[Series<'_>]) -> 
             r#"<c:ser><c:idx val="{i}"/><c:order val="{i}"/><c:tx><c:v>{}</c:v></c:tx>"#,
             escape_text(&s.spec.name)
         );
-        if let Some(c) = s.spec.color {
+        let dots = kind == Scatter && !chart.connect && !chart.smooth;
+        if dots {
+            xml.push_str("<c:spPr><a:ln><a:noFill/></a:ln></c:spPr>")
+        } else if let Some(c) = s.spec.color {
             let fill = format!(
                 r#"<a:solidFill><a:srgbClr val="{}"/></a:solidFill>"#,
                 hex(c)
             );
-            let fill = if matches!(kind, Line | Line3D | Scatter | Radar) {
+            let fill = if matches!(kind, Line | Line3D | Scatter | Radar) && !chart.filled {
                 format!("<a:ln>{fill}</a:ln>")
             } else {
                 fill
             };
             let _ = write!(xml, "<c:spPr>{fill}</c:spPr>");
         }
-        if kind == Scatter && !chart.smooth && s.spec.color.is_none() {
-            xml.push_str("<c:spPr><a:ln><a:noFill/></a:ln></c:spPr>")
-        }
         if matches!(kind, Line | Line3D | Radar | Scatter | Stock) {
-            let marker = if chart.markers || kind == Scatter {
-                "circle"
-            } else {
-                "none"
-            };
-            let _ = write!(xml, r#"<c:marker><c:symbol val="{marker}"/></c:marker>"#);
+            let marker = if chart.markers { "circle" } else { "none" };
+            let _ = write!(xml, r#"<c:marker><c:symbol val="{marker}"/>"#);
+            if dots && let Some(rgb) = s.spec.color {
+                let _ = write!(
+                    xml,
+                    r#"<c:spPr><a:solidFill><a:srgbClr val="{}"/></a:solidFill></c:spPr>"#,
+                    hex(rgb)
+                );
+            }
+            xml.push_str("</c:marker>");
         }
         if circle && chart.explosion > 0 {
             let _ = write!(xml, r#"<c:explosion val="{}"/>"#, chart.explosion);
@@ -154,6 +166,9 @@ fn plot(chart: &Chart, kind: ChartKind, start: usize, series: &[Series<'_>]) -> 
         if let Some(size) = &s.size {
             xml.push_str(&reference("bubbleSize", size, true))
         }
+        if kind == Bubble && chart.bubble_3d {
+            xml.push_str(r#"<c:bubble3D val="1"/>"#)
+        }
         if matches!(kind, Line | Scatter) {
             let _ = write!(xml, r#"<c:smooth val="{}"/>"#, u8::from(chart.smooth));
         }
@@ -164,6 +179,15 @@ fn plot(chart: &Chart, kind: ChartKind, start: usize, series: &[Series<'_>]) -> 
     }
     if matches!(kind, Column | Bar) && chart.grouping != Grouping::Standard {
         xml.push_str(r#"<c:overlap val="100"/>"#)
+    }
+    if matches!(kind, Column3D | Bar3D) {
+        let shape = match chart.bar_shape {
+            BarShape::Box => "box",
+            BarShape::Cone => "cone",
+            BarShape::Cylinder => "cylinder",
+            BarShape::Pyramid => "pyramid",
+        };
+        let _ = write!(xml, r#"<c:shape val="{shape}"/>"#);
     }
     if kind == Doughnut {
         xml.push_str(r#"<c:holeSize val="50"/>"#)
@@ -177,7 +201,9 @@ fn plot(chart: &Chart, kind: ChartKind, start: usize, series: &[Series<'_>]) -> 
     if !circle {
         let ids: &[u8] = if start != 0 {
             &[3, 4]
-        } else if matches!(kind, Surface | Contour | Line3D | Area3D) {
+        } else if chart.grouping == Grouping::Depth
+            || matches!(kind, Surface | Contour | Line3D | Area3D)
+        {
             &[1, 2, 5]
         } else {
             &[1, 2]
@@ -213,7 +239,10 @@ pub(super) fn write(chart: &Chart, s: &[Series<'_>], date1904: bool) -> Result<S
         );
     }
     xml.push_str("<c:plotArea><c:layout/>");
-    if k == Combo {
+    if chart.volume {
+        xml.push_str(&plot(chart, Column, 0, &s[..1]));
+        xml.push_str(&plot(chart, Stock, 1, &s[1..]));
+    } else if k == Combo {
         let n = s.len() - 1;
         xml.push_str(&plot(chart, Column, 0, &s[..n]));
         xml.push_str(&plot(chart, Line, n, &s[n..]));
@@ -243,11 +272,11 @@ pub(super) fn write(chart: &Chart, s: &[Series<'_>], date1904: bool) -> Result<S
             &chart.y_title,
             false,
         ));
-        if k == Combo {
+        if k == Combo || chart.volume {
             xml.push_str(&axis("catAx", 3, 4, "b", "", true));
             xml.push_str(&axis("valAx", 4, 3, "r", "", false));
         }
-        if matches!(k, Surface | Contour | Line3D | Area3D) {
+        if chart.grouping == Grouping::Depth || matches!(k, Surface | Contour | Line3D | Area3D) {
             xml.push_str(&axis("serAx", 5, 2, "b", "", k == Contour))
         }
     }

@@ -1,9 +1,9 @@
 //! Read, create and edit Excel workbooks without losing what you did not touch.
 //!
-//! `xlsx-intact` edits `.xlsx` and `.xlsm` files at the cell level: the
-//! worksheets you change are patched in place, and every other part of the
-//! file (VBA projects, charts, pivot tables, comments, features this crate
-//! does not know about) is copied byte for byte. It has no third-party
+//! `xlsx-intact` patches cells, named tables, charts and drawings in
+//! `.xlsx` and `.xlsm` files. Untouched parts, including VBA projects,
+//! pivot tables and unknown features, are copied byte for byte.
+//! It has no third-party
 //! dependency besides a deflate implementation and no `unsafe` code, and
 //! treats every file as untrusted input: malformed files produce errors that
 //! name the part, sheet and cell, never panics.
@@ -62,12 +62,12 @@ pub use model::{
 pub use sheet::Cell;
 pub use table::{CellField, ExcelDate, Row, RowCells, RowColumn, Table, TrIssue, Upsert, tr};
 pub use workbook::{
-    Accept, Anchor, Chart, ChartInfo, ChartKind, ChartSeries, ColumnProperties, Comment, Compare,
-    ConditionalFormat, ConditionalFormatInfo, DefinedName, DrawingInfo, EmptyCells, ExcelTable,
-    ExcelTableColumn, FilterState, Grouping, IconSet, Link, Margins, OnInvalid, Operand,
-    Orientation, PageSetup, Paper, RowProperties, SeriesInfo, Shape, ShapeKind, SheetProtection,
-    SparklineGroup, SparklineInfo, SparklineKind, TableOptions, TableStyle, ThemePalette,
-    Validation, Workbook, Worksheet, WorksheetMut,
+    Accept, Anchor, BarShape, Chart, ChartInfo, ChartKind, ChartSeries, ColumnProperties, Comment,
+    Compare, ConditionalFormat, ConditionalFormatInfo, DefinedName, DrawingInfo, EmptyCells,
+    ExcelTable, ExcelTableColumn, FilterState, Grouping, IconSet, Link, Margins, OnInvalid,
+    Operand, Orientation, PageSetup, Paper, RowProperties, SeriesInfo, Shape, ShapeKind,
+    SheetProtection, SparklineGroup, SparklineInfo, SparklineKind, TableOptions, TableStyle,
+    ThemePalette, Validation, Workbook, Worksheet, WorksheetMut,
 };
 
 /// Implements [`trait@Row`] for a struct with named fields; the attributes are

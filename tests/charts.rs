@@ -61,3 +61,35 @@ fn chart_title_does_not_touch_the_plot() -> Result<()> {
     assert!(xml.contains("<c:v>987</c:v>") && xml.contains("$B$2:$B$6"));
     Ok(())
 }
+
+#[test]
+fn chart_variants() -> Result<()> {
+    let (original, expected, edited) = common::gallery::variants()?;
+    assert_eq!(expected.len(), 54);
+    if let Some(dir) = std::env::var_os("CHART_EXAMPLES") {
+        let d = std::path::PathBuf::from(dir);
+        std::fs::write(d.join("variants.xlsx"), original).unwrap();
+        std::fs::write(d.join("variants-edited.xlsx"), edited).unwrap();
+    }
+    Ok(())
+}
+
+#[test]
+fn refuse_to_orphan_waterfall_totals() -> Result<()> {
+    let mut w = data()?;
+    let mut s = w.sheet_mut("Sheet1")?;
+    let mut c = Chart::new(Waterfall).series(ChartSeries::new("Change", "B1:B6")?);
+    c.totals = vec![5];
+    let id = s.add_chart(Anchor::new("G1", 360, 230)?, &c)?;
+    s.set_chart_title(id, "Keep this")?;
+    assert!(
+        s.set_chart_series_ranges(id, 0, &ChartSeries::new("Change", "B1:B4")?)
+            .is_err()
+    );
+    let saved = w.to_bytes()?;
+    let changed = Workbook::from_bytes(saved)?;
+    let chart = &changed.sheet("Sheet1")?.charts()?[0];
+    assert_eq!(chart.title, "Keep this");
+    assert!(chart.series[0].values.as_ref().unwrap().ends_with("$B$6"));
+    Ok(())
+}

@@ -49,3 +49,20 @@ fn reject_bad_drawing_edits_and_discard() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn reject_truncated_or_damaged_images() -> Result<()> {
+    let mut w = Workbook::new();
+    let mut ws = w.sheet_mut("Sheet1")?;
+    let anchor = Anchor::new("D3", 32, 32)?;
+    for file in ["tile.png", "tile.jpg"] {
+        let mut data = fixture_bytes(file);
+        for n in 0..data.len() {
+            assert!(ws.add_image(anchor, &data[..n], "").is_err());
+        }
+        data[4] ^= 0x80;
+        assert!(ws.add_image(anchor, &data, "").is_err());
+    }
+    assert!(w.sheet("Sheet1")?.drawings()?.is_empty());
+    Ok(())
+}

@@ -10,7 +10,7 @@
 mod book_xml;
 mod chart;
 mod defined;
-pub use chart::{Chart, ChartInfo, ChartKind, ChartSeries, Grouping, SeriesInfo};
+pub use chart::{BarShape, Chart, ChartInfo, ChartKind, ChartSeries, Grouping, SeriesInfo};
 mod drawing;
 mod facts;
 pub use drawing::{Anchor, DrawingInfo, Shape, ShapeKind};
@@ -811,6 +811,9 @@ impl Workbook {
             }
         }
         let theme_part = self.save_theme(&mut pkg)?;
+        if !self.pending.is_empty() {
+            pkg.check_output_limits()?;
+        }
         let result = write(&pkg)?;
         self.theme_part = theme_part;
         self.pending = pending::Pending::default();

@@ -447,3 +447,112 @@ fn rows_past_the_table_are_not_collected() {
     let ws = wb.sheet("Sheet1").unwrap();
     assert_eq!(ws.read_rows::<One>().unwrap().len(), 0);
 }
+
+#[test]
+fn shared_media_has_independent_anchors() -> Result<()> {
+    use crate::Anchor;
+    let mut wb = Workbook::new();
+    let a = Anchor::new("B2", 80, 40)?;
+    let png = include_bytes!("../../tests/fixtures/tile.png");
+    let id = wb.sheet_mut("Sheet1")?.add_image(a, png, "First")?;
+    let other = wb.add_sheet("Other")?.add_image(a, png, "Other")?;
+    let mut wb = Workbook::from_bytes(wb.to_bytes()?)?;
+    let first = "xl/drawings/drawing1.xml";
+    let second = "xl/drawings/drawing2.xml";
+    let mut rels = wb.pkg.rels(second)?;
+    rels.items[0].target = wb.pkg.rels(first)?.items[0].target.clone();
+    wb.pkg.set_rels(second, &rels)?;
+    let original = wb.current_part(second)?.into_owned();
+    wb.sheet_mut("Sheet1")?
+        .set_drawing_anchor(id, Anchor::new("D3", 120, 60)?)?;
+    let mut wb = Workbook::from_bytes(wb.to_bytes()?)?;
+    assert_eq!(wb.current_part(second)?.as_ref(), original);
+    assert_eq!(wb.sheet("Other")?.image_bytes(other)?, png);
+    assert_eq!(
+        wb.sheet("Other")?.drawings()?[0].at.unwrap().to_string(),
+        "B2"
+    );
+    assert_eq!(
+        wb.sheet("Sheet1")?.drawings()?[0].at.unwrap().to_string(),
+        "D3"
+    );
+    let saved = wb.to_bytes()?;
+    assert_eq!(wb.to_bytes()?, saved);
+    Ok(())
+}
+
+#[test]
+fn generated_relationships_count_against_package_limits() -> Result<()> {
+    use crate::Anchor;
+    let bytes = Workbook::new().to_bytes()?;
+    let reopened = Workbook::from_bytes(bytes.clone())?;
+    let limits = Limits {
+        max_parts: reopened.pkg.part_names().count() + 3,
+        ..Limits::default()
+    };
+    let mut wb = Workbook::from_bytes_with(bytes.clone(), limits)?;
+    let png = include_bytes!("../../tests/fixtures/tile.png");
+    let id = wb
+        .sheet_mut("Sheet1")?
+        .add_image(Anchor::new("A1", 50, 50)?, png, "First")?;
+    assert!(wb.to_bytes().is_err());
+    assert_eq!(wb.sheet("Sheet1")?.image_bytes(id)?, png);
+    wb.discard_edits();
+    assert_eq!(wb.to_bytes()?, bytes);
+    Ok(())
+}
+
+#[test]
+fn mutated_workbook_objects_do_not_panic() -> Result<()> {
+    use crate::{Anchor, Chart, ChartKind, ChartSeries, SparklineKind, TableOptions};
+    let mut base = Workbook::new();
+    let mut s = base.sheet_mut("Sheet1")?;
+    s.set("A1", "Amount")?.set("A2", 4)?.set("A3", 7)?;
+    s.create_table("A1:A3", TableOptions::new("Items"))?;
+    s.add_sparkline("B1", "A2:A3", SparklineKind::Column)?;
+    for k in [ChartKind::Histogram, ChartKind::Column] {
+        s.add_chart(
+            Anchor::new("C1", 320, 180)?,
+            &Chart::new(k).series(ChartSeries::new("Values", "A2:A3")?),
+        )?;
+    }
+    let mut base = Workbook::from_bytes(base.to_bytes()?)?;
+    let mut state = 789u32;
+    for path in [
+        SHEET,
+        "xl/tables/table1.xml",
+        "xl/drawings/drawing1.xml",
+        "xl/charts/chart1.xml",
+        "xl/charts/chartEx1.xml",
+        "xl/drawings/_rels/drawing1.xml.rels",
+    ] {
+        let original = base.current_part(path)?.into_owned();
+        for i in 0..500 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let mut data = original.clone();
+            let at = state as usize % data.len();
+            match i % 4 {
+                0 => data.truncate(at),
+                1 => data[at] ^= 0x80,
+                2 => data[at] = b'<',
+                _ => data[at] = b'9',
+            }
+            base.pkg.set_part(path, data, None)?;
+            if let Ok(ws) = base.sheet("Sheet1") {
+                match path {
+                    SHEET => {
+                        let _ = ws.sparklines();
+                    }
+                    "xl/tables/table1.xml" => {
+                        let _ = ws.excel_tables();
+                    }
+                    _ => {
+                        let _ = ws.charts();
+                    }
+                }
+            }
+        }
+        base.pkg.set_part(path, original, None)?;
+    }
+    Ok(())
+}

@@ -211,10 +211,16 @@ impl Part {
         let id = child(ser, "dataId")?
             .attr("val")
             .ok_or_else(|| Error::corrupt("missing data id"))?;
-        child(&self.root, "chartData")?
+        let mut data = child(&self.root, "chartData")?
             .all("data")
-            .find(|e| e.attr("id") == Some(id))
-            .ok_or_else(|| Error::corrupt("unresolved series data"))
+            .filter(|e| e.attr("id") == Some(id));
+        let target = data
+            .next()
+            .ok_or_else(|| Error::corrupt("unresolved series data"))?;
+        if data.next().is_some() {
+            return Err(Error::corrupt("duplicate chart data id"));
+        }
+        Ok(target)
     }
     fn info(&self) -> Result<ChartInfo> {
         let plot = self.plot()?;
@@ -238,7 +244,11 @@ impl Part {
         } else {
             for group in &plot.children {
                 if let Some(f) = family(group) {
-                    kind = if kind.is_some() { Some(Combo) } else { Some(f) }
+                    kind = if kind.is_some() && f != Stock {
+                        Some(Combo)
+                    } else {
+                        Some(f)
+                    }
                 }
                 for s in group.all("ser") {
                     series.push(SeriesInfo {
@@ -272,6 +282,38 @@ impl Worksheet<'_> {
             .map(Part::info)
             .collect()
     }
+}
+// A rebind replaces the formula and cached points. Preserve unfamiliar
+// structures by declining the operation instead of dropping extra children.
+fn plain_dimension(e: &Elem, modern: bool) -> bool {
+    if modern {
+        return e.all("f").count() == 1
+            && e.children.iter().all(|c| match c.local() {
+                "f" => c.children.is_empty(),
+                "lvl" => c
+                    .children
+                    .iter()
+                    .all(|p| p.local() == "pt" && p.children.is_empty()),
+                _ => false,
+            });
+    }
+    let [reference] = e.children.as_slice() else {
+        return false;
+    };
+    matches!(reference.local(), "numRef" | "strRef")
+        && reference.all("f").count() == 1
+        && reference.children.iter().all(|c| match c.local() {
+            "f" => c.children.is_empty(),
+            "numCache" | "strCache" => c.children.iter().all(|p| match p.local() {
+                "formatCode" | "ptCount" => p.children.is_empty(),
+                "pt" => p
+                    .children
+                    .iter()
+                    .all(|v| v.local() == "v" && v.children.is_empty()),
+                _ => false,
+            }),
+            _ => false,
+        })
 }
 impl WorksheetMut<'_> {
     /// Change the title of a chart, without rewriting its series or plot.
@@ -337,15 +379,34 @@ impl WorksheetMut<'_> {
         ranges: &ChartSeries,
     ) -> Result<&mut Self> {
         let p = self.wb.editable_chart(self.i, id)?;
+        if p.root.child("externalData").is_some()
+            || p.root.child("pivotSource").is_some()
+            || p.root
+                .child("chartData")
+                .is_some_and(|c| c.child("externalData").is_some())
+        {
+            return Err(Error::unsupported("cannot rebind a linked chart"));
+        }
         let plot = p.plot()?;
         let missing = || Error::not_found("chart series");
+        let mut subtotals = None;
         let target = if p.modern {
             let series = child(plot, "plotAreaRegion")?
                 .all("series")
                 .filter(|s| s.child("dataId").is_some())
                 .nth(index)
                 .ok_or_else(missing)?;
-            p.dimension(series)?
+            subtotals = series.child("layoutPr").and_then(|e| e.child("subtotals"));
+            let target = p.dimension(series)?;
+            if child(plot, "plotAreaRegion")?
+                .all("series")
+                .filter(|s| s.child("dataId").and_then(|e| e.attr("val")) == target.attr("id"))
+                .count()
+                != 1
+            {
+                return Err(Error::unsupported("shared chart data"));
+            }
+            target
         } else {
             plot.children
                 .iter()
@@ -357,6 +418,20 @@ impl WorksheetMut<'_> {
         let bubble = target.child("bubbleSize").is_some();
         let mut budget = crate::limits::Budget::new(&self.wb.limits);
         let s = Series::read(self.wb, self.i, ranges, xy, bubble, &mut budget)?;
+        if let Some(group) = subtotals
+            && group
+                .all("idx")
+                .any(|e| e.num::<u32>("val").is_none_or(|i| i >= s.val.count))
+        {
+            return Err(Error::invalid_input("subtotal outside the new series"));
+        }
+        if s.cat.as_ref().is_some_and(|d| !d.parents.is_empty())
+            && !(p.modern && target.child("numDim").and_then(|e| e.attr("type")) == Some("size"))
+        {
+            return Err(Error::invalid_input(
+                "multiple category columns require a hierarchy chart",
+            ));
+        }
         let mut patches = vec![];
         let mut add = |tag: &str, source: Option<&Data>, numeric: bool| -> Result<()> {
             let el = target.child(tag);
@@ -364,18 +439,18 @@ impl WorksheetMut<'_> {
                 return Err(Error::unsupported("series dimensions differ"));
             }
             if let (Some(e), Some(d)) = (el, source) {
-                if e.child("extLst").is_some()
-                    || e.child("multiLvlStrRef").is_some()
-                    || e.children.iter().any(|c| c.child("extLst").is_some())
-                {
+                if !plain_dimension(e, p.modern) {
                     return Err(Error::unsupported("series has extended data"));
                 }
                 let xml = if p.modern {
                     extended::dim(
                         d,
                         numeric,
-                        e.attr("type")
-                            .ok_or_else(|| Error::corrupt("missing dimension type"))?,
+                        match e.attr("type") {
+                            Some(t @ ("val" | "size" | "colorVal")) if numeric => t,
+                            Some("cat") if !numeric => "cat",
+                            _ => return Err(Error::unsupported("unknown dimension type")),
+                        },
                     )
                 } else {
                     classic::reference(tag, d, numeric)

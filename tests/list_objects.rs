@@ -10,6 +10,7 @@ fn table_fixtures_roundtrip() -> Result<()> {
         "table-totals.xlsx",
         "table-formulas.xlsx",
         "table-filter.xlsx",
+        "table-combined.xlsx",
         "table-mixed.xlsm",
         "table-keys.xlsx",
         "table-two.xlsx",

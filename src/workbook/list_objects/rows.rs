@@ -144,6 +144,7 @@ impl ExcelTable {
         let mut seen = None;
         let last_data = b.row - self.totals;
         let mut heading_count = 0;
+        let mut calculated = vec![0u32; self.columns.len()];
         let mut cells = Cells::new();
         let mut side = false;
         let mut budget = crate::limits::Budget::new(limits);
@@ -175,10 +176,11 @@ impl ExcelTable {
                         return Err(Error::invalid_input("duplicate key in table"));
                     }
                 }
-                if let Some(f) = &spec.formula
-                    && c.formula.as_deref() != Some(f.as_str())
-                {
-                    return Err(Error::unsupported("exception in calculated column"));
+                if let Some(f) = &spec.formula {
+                    if c.formula.as_deref() != Some(f.as_str()) {
+                        return Err(Error::unsupported("exception in calculated column"));
+                    }
+                    calculated[usize::from(p.col - a.col)] += 1;
                 }
             }
             if (last_data..=b.row + 1).contains(&p.row) {
@@ -191,6 +193,14 @@ impl ExcelTable {
         }
         if heading_count != self.columns.len() {
             return Err(Error::corrupt("incomplete table header"));
+        }
+        if self
+            .columns
+            .iter()
+            .zip(calculated)
+            .any(|(spec, n)| spec.formula.is_some() && n != last_data - a.row)
+        {
+            return Err(Error::unsupported("incomplete calculated column"));
         }
         if let Some(row) = seen {
             if self.state == FilterState::Active {
@@ -432,6 +442,10 @@ impl WorksheetMut<'_> {
             .iter()
             .map(|k| t.col(k))
             .collect::<Result<Vec<_>>>()?;
+        let supplied: std::collections::HashSet<_> = indices.iter().copied().collect();
+        if supplied.len() != indices.len() {
+            return Err(Error::invalid_input("duplicate table field"));
+        }
         if rows.iter().any(|r| {
             r.as_ref().len() != columns.len() || r.as_ref().iter().all(|v| *v == CellValue::Empty)
         }) {
@@ -490,7 +504,7 @@ impl WorksheetMut<'_> {
                 }
                 for (&col, &xf) in &styles {
                     let at = CellRef { row, col };
-                    if !explicit.contains_key(&at) && !indices.contains(&col) {
+                    if !explicit.contains_key(&at) && !supplied.contains(&col) {
                         budget.take(std::mem::size_of::<CellEdit>())?;
                         plan.writes.insert(at, CellEdit::Style(xf));
                     }

@@ -628,6 +628,34 @@ impl Package {
         })
     }
 
+    /// Include generated relationship and content-type parts in the final
+    /// budget without inflating any untouched entries.
+    pub(crate) fn check_output_limits(&self) -> Result<()> {
+        if self.index.len() >= self.limits.max_parts {
+            return Err(Error::limit("max_parts"));
+        }
+        let content_size = match (&self.ct_entry, self.ct_dirty) {
+            (Some(e), false) => e.uncompressed_size,
+            _ => self.content_types_bytes()?.len() as u64,
+        };
+        let mut total = 0u64;
+        for size in std::iter::once(content_size).chain(self.parts.iter().flatten().map(|part| {
+            match &part.data {
+                PartData::Untouched(entry) => entry.uncompressed_size,
+                PartData::Modified(bytes) => bytes.len() as u64,
+            }
+        })) {
+            if size > self.limits.max_part_size {
+                return Err(Error::limit("max_part_size"));
+            }
+            total = total
+                .checked_add(size)
+                .filter(|&n| n <= self.limits.max_total_uncompressed)
+                .ok_or_else(|| Error::limit("max_total_uncompressed"))?;
+        }
+        Ok(())
+    }
+
     /// Serializes the package: original entry order, `[Content_Types].xml`
     /// first, new parts last. Untouched parts (and the content type table and
     /// relationship parts, unless changed) keep their compressed bytes.

@@ -141,7 +141,7 @@ function Make-Rich($excel) {
 }
 
 function Make-Tables($excel) {
-    foreach ($kind in 'basic','totals','formulas','filter','two','keys','mixed') {
+    foreach ($kind in 'basic','totals','formulas','filter','two','keys','combined','mixed') {
         $b = New-Book $excel; $ws = $b.Sheet
         $ws.Name = 'Aral' + [char]0x131 + 'k'
         $ws.Range('A1').Value2 = 'No'
@@ -160,6 +160,13 @@ function Make-Tables($excel) {
             totals { $lo.ShowTotals = $true; $lo.ListColumns.Item(3).TotalsCalculation = 1 }
             formulas { $ws.Range('C2:C4').Formula = '=[@No]*2' }
             filter { [void]$lo.Range.AutoFilter(3, '>25') }
+            combined {
+                $ws.Range('D5:D6').ClearContents() | Out-Null
+                $ws.Range('C2:C4').Formula = '=[@No]*2'
+                $lo.ShowTotals = $true
+                $lo.ListColumns.Item(3).TotalsCalculation = 1
+                [void]$lo.Range.AutoFilter(1, '>101')
+            }
             keys { $ws.Range('A2').Value2 = 'Istanbul'; $ws.Range('A3').Value2 = 'Toplam' }
             two {
                 $other = $b.Book.Worksheets.Add()
