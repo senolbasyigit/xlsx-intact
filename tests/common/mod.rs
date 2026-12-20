@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod gallery;
 pub const FIXTURES: [&str; 5] = [
     "basic.xlsx",
     "styled.xlsx",

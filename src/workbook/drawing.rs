@@ -160,13 +160,22 @@ pub(super) struct Drawing {
     shell: Option<Shell>,
 }
 fn visit(e: &Elem, f: &mut impl FnMut(&Elem)) {
+    if e.local() == "Fallback" {
+        return;
+    }
     f(e);
     for c in &e.children {
         visit(c, f)
     }
 }
-fn object(anchor: &Elem) -> Option<(&Elem, &Elem)> {
+pub(super) fn object(anchor: &Elem) -> Option<(&Elem, &Elem)> {
     for e in &anchor.children {
+        if e.local() == "AlternateContent"
+            && let Some(choice) = e.child("Choice")
+            && let Some(obj) = object(choice)
+        {
+            return Some(obj);
+        }
         for nv in &e.children {
             if let Some(prop) = nv.child("cNvPr") {
                 return Some((e, prop));
@@ -183,7 +192,7 @@ impl Drawing {
             if e.local() == "cNvPr"
                 && let Some(n) = e.num::<u32>("id")
             {
-                duplicate |= !used.insert(n)
+                duplicate |= n != 0 && !used.insert(n)
             }
         });
         if duplicate {
@@ -218,7 +227,12 @@ fn unique_rel<'a>(rels: &'a Relationships, id: &str, kind: &str) -> Result<&'a R
     let r = iter
         .next()
         .ok_or_else(|| Error::corrupt("missing drawing relationship"))?;
-    if iter.next().is_some() || r.external || !rel_is(&r.rel_type, kind) {
+    if iter.next().is_some()
+        || r.external
+        || !(rel_is(&r.rel_type, kind)
+            || kind == "chartEx"
+                && r.rel_type == "http://schemas.microsoft.com/office/2014/relationships/chartEx")
+    {
         return Err(Error::unsupported(
             "ambiguous or external drawing relationship",
         ));
@@ -306,9 +320,16 @@ impl WorksheetMut<'_> {
             }
             let (path, target) = self.wb.allocate_part(&d.path, res.stem, res.ext)?;
             self.wb.check_part_size(&path, res.data.len())?;
+            if res.kind == "chartEx" {
+                super::chart::extended::stage_styles(self.wb, &path)?;
+            }
             d.rels.items.push(Relationship {
                 id: rid,
-                rel_type: format!("{REL}/{}", res.kind),
+                rel_type: if res.kind == "chartEx" {
+                    "http://schemas.microsoft.com/office/2014/relationships/chartEx".into()
+                } else {
+                    format!("{REL}/{}", res.kind)
+                },
                 target,
                 external: false,
             });

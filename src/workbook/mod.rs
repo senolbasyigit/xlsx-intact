@@ -8,7 +8,9 @@
 //! was not edited is copied byte for byte, compressed bytes included.
 
 mod book_xml;
+mod chart;
 mod defined;
+pub use chart::{Chart, ChartInfo, ChartKind, ChartSeries, Grouping, SeriesInfo};
 mod drawing;
 mod facts;
 pub use drawing::{Anchor, DrawingInfo, Shape, ShapeKind};

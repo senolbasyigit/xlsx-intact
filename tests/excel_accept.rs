@@ -36,6 +36,9 @@ fn run(bytes: &[u8], file: &str, args: &[&str], prefix: &str) -> Option<String> 
         eprintln!("skipped: set EXCEL_ACCEPT=1");
         return None;
     }
+    if let Some(out) = std::env::var_os("EXCEL_OUTPUT_DIR") {
+        std::fs::write(std::path::PathBuf::from(out).join(file), bytes).unwrap();
+    }
     let dir = TempDir::new("excel");
     let path = dir.path(file);
     std::fs::write(&path, bytes).unwrap();
@@ -836,4 +839,93 @@ fn excel_accepts_sparklines() {
         "$s=$wb.Worksheets.Item(2); @($s.Range('E1:E4').SparklineGroups.Count,$s.Range('E1').SparklineGroups.Item(1).Type,$s.Range('E3').SparklineGroups.Item(1).Type,$s.Range('E4').SparklineGroups.Item(1).Type) -join '|'",
         "3|1|2|3",
     );
+}
+
+#[test]
+#[ignore = "needs desktop Excel; EXCEL_ACCEPT=1"]
+fn excel_accepts_all_chart_families() -> xlsx_intact::Result<()> {
+    for modern in [false, true] {
+        let (bytes, mut expected, edited) = common::gallery::charts(modern)?;
+        // Region maps need the cx4 feature. Older builds display the fallback
+        // object while preserving the chart part for a supporting version.
+        let mut allowed = vec![expected.clone()];
+        if modern {
+            expected.pop();
+            allowed.push(expected.clone());
+        }
+        for (changed, data) in [(false, bytes), (true, edited)] {
+            let file = match (modern, changed) {
+                (false, false) => "classic.xlsx",
+                (false, true) => "classic-edited.xlsx",
+                (true, false) => "extended.xlsx",
+                (true, true) => "extended-edited.xlsx",
+            };
+            let eval = "$sheet=$wb.Worksheets.Item(1); $objects=$sheet.ChartObjects(); $types=foreach($i in 1..$objects.Count){$c=$objects.Item($i).Chart; if($c.SeriesCollection().Count -lt 1 -or !$c.HasTitle){throw 'missing chart data'}; if($c.ChartType -in 83,85){if($c.SeriesCollection().Count -ne 3 -or $c.SeriesCollection().Item(1).Formula -notmatch $endCell){throw 'surface dimensions'}}elseif($c.SeriesCollection().Item(1).Points().Count -lt 1){throw 'empty series'}; if($c.ChartTitle.Text -eq 'Updated'){$n++}; $c.ChartType}; if($sheet.Shapes.Count -ne $expectedCount){throw 'lost drawing'}; if($n -ne $editedCount){throw 'wrong titles'}; $types -join ','";
+            let expr = format!(
+                "$n=0; $endCell='B\\${}'; $expectedCount={}; {eval}",
+                if changed { 5 } else { 6 },
+                allowed[0].len()
+            )
+            .replace("$editedCount", if changed { "$objects.Count" } else { "0" });
+            if let Some(result) = run(&data, file, &["-Eval", &expr], "EVAL=") {
+                let got = result
+                    .split(',')
+                    .map(|x| x.parse::<i32>().unwrap())
+                    .collect::<Vec<_>>();
+                assert!(allowed.contains(&got), "{file}: {got:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs desktop Excel; EXCEL_ACCEPT=1"]
+fn excel_accepts_table_dashboard() -> xlsx_intact::Result<()> {
+    use xlsx_intact::{Anchor, Chart, ChartKind, ChartSeries, SparklineKind};
+    let mut wb = Workbook::open(fixture("table-mixed.xlsm"))?;
+    let mut s = wb.sheet_mut("Aralık")?;
+    let chart = Chart::new(ChartKind::Column)
+        .title("Sales")
+        .series(ChartSeries::new("Amount", "C2:C4")?.categories("B2:B4")?);
+    let id = s.add_chart(Anchor::new("G24", 400, 220)?, &chart)?;
+    s.add_button("B9:D10", "Run", Some("Hello"))?;
+    s.add_image(
+        Anchor::new("G19", 80, 60)?,
+        &fixture_bytes("tile.png"),
+        "Logo",
+    )?;
+    s.append_table_row(
+        "Satislar",
+        &[
+            ("No", 104.into()),
+            ("Ürün", "New".into()),
+            ("Tutar", 135.into()),
+        ],
+    )?;
+    s.set_chart_series_ranges(
+        id,
+        0,
+        &ChartSeries::new("Amount", "C2:C5")?.categories("B2:B5")?,
+    )?;
+    s.add_sparkline("F5", "C2:C5", SparklineKind::Line)?;
+    let bytes = wb.to_bytes()?;
+    for path in [
+        "xl/vbaProject.bin",
+        "xl/charts/chart1.xml",
+        "xl/comments1.xml",
+    ] {
+        assert!(part(&bytes, path).is_some(), "{path}");
+        assert_eq!(
+            part(&bytes, path),
+            part(&fixture_bytes("table-mixed.xlsm"), path)
+        );
+    }
+    accept_where(
+        &bytes,
+        "dashboard.xlsm",
+        "$s=$wb.Worksheets.Item(1); $t=$s.ListObjects.Item(1); $c=$s.ChartObjects().Item(2).Chart; @($t.ListRows.Count,$t.AutoFilter.Range.Address(),$s.ChartObjects().Count,$c.ChartTitle.Text,($c.SeriesCollection().Item(1).Values -join ','),$s.Range('F5').SparklineGroups.Count,$s.Comments.Count,$s.Pictures().Count,$s.Buttons().Count,($s.Buttons().Item(1).OnAction -match 'Hello$')) -join '|'",
+        "4|$A$1:$C$5|2|Sales|20,30,40,135|1|1|1|1|True",
+    );
+    Ok(())
 }

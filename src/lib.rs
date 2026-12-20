@@ -62,11 +62,12 @@ pub use model::{
 pub use sheet::Cell;
 pub use table::{CellField, ExcelDate, Row, RowCells, RowColumn, Table, TrIssue, Upsert, tr};
 pub use workbook::{
-    Accept, Anchor, ColumnProperties, Comment, Compare, ConditionalFormat, ConditionalFormatInfo,
-    DefinedName, DrawingInfo, EmptyCells, ExcelTable, ExcelTableColumn, FilterState, IconSet, Link,
-    Margins, OnInvalid, Operand, Orientation, PageSetup, Paper, RowProperties, Shape, ShapeKind,
-    SheetProtection, SparklineGroup, SparklineInfo, SparklineKind, TableOptions, TableStyle,
-    ThemePalette, Validation, Workbook, Worksheet, WorksheetMut,
+    Accept, Anchor, Chart, ChartInfo, ChartKind, ChartSeries, ColumnProperties, Comment, Compare,
+    ConditionalFormat, ConditionalFormatInfo, DefinedName, DrawingInfo, EmptyCells, ExcelTable,
+    ExcelTableColumn, FilterState, Grouping, IconSet, Link, Margins, OnInvalid, Operand,
+    Orientation, PageSetup, Paper, RowProperties, SeriesInfo, Shape, ShapeKind, SheetProtection,
+    SparklineGroup, SparklineInfo, SparklineKind, TableOptions, TableStyle, ThemePalette,
+    Validation, Workbook, Worksheet, WorksheetMut,
 };
 
 /// Implements [`trait@Row`] for a struct with named fields; the attributes are
